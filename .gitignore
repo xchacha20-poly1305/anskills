@@ -1,0 +1,11 @@
+# Binaries
+/anskills
+*.exe
+*.test
+*.out
+
+# Coverage / OS
+coverage.txt
+.DS_Store
+
+.idea/

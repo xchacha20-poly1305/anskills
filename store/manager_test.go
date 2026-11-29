@@ -1,0 +1,568 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/stretchr/testify/suite"
+	"github.com/xchacha20-poly1305/anskills/config"
+	"github.com/xchacha20-poly1305/anskills/discover"
+	"github.com/xchacha20-poly1305/anskills/source"
+)
+
+type ManagerSuite struct {
+	suite.Suite
+}
+
+func TestManagerSuite(t *testing.T) {
+	suite.Run(t, new(ManagerSuite))
+}
+
+func (s *ManagerSuite) TestHashDirDeterminismCRLFExcludedAndSymlinks() {
+	dirLF := s.T().TempDir()
+	dirCRLF := s.T().TempDir()
+
+	s.writeTestFile(filepath.Join(dirLF, "SKILL.md"), "---\nname: alpha\n---\nline1\nline2\n", 0o644)
+	s.writeTestFile(filepath.Join(dirLF, "scripts", "run.sh"), "#!/bin/sh\necho hi\n", 0o755)
+	// Binary file with NUL byte must NOT have CRLF normalized.
+	binContent := []byte{'A', 0x00, '\r', '\n', 'B'}
+	s.Require().NoError(os.WriteFile(filepath.Join(dirLF, "data.bin"), binContent, 0o644))
+
+	s.writeTestFile(filepath.Join(dirCRLF, "SKILL.md"), "---\r\nname: alpha\r\n---\r\nline1\r\nline2\r\n", 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, "scripts", "run.sh"), "#!/bin/sh\r\necho hi\r\n", 0o755)
+	s.Require().NoError(os.WriteFile(filepath.Join(dirCRLF, "data.bin"), binContent, 0o644))
+
+	// Excluded dirs/files should not affect the hash.
+	s.writeTestFile(filepath.Join(dirCRLF, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, ".claude-plugin", "plugin.json"), `{"name":"x"}`, 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, ".codex-plugin", "plugin.json"), `{"name":"x"}`, 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, ".cursor-plugin", "plugin.json"), `{"name":"x"}`, 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, ".grok-plugin", "plugin.json"), `{"name":"x"}`, 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, "__pycache__", "mod.pyc"), "junk", 0o644)
+	s.writeTestFile(filepath.Join(dirCRLF, ".DS_Store"), "junk", 0o644)
+
+	// Unsafe symlinks (broken, loop, outside root) should be skipped safely.
+	outsideFile := filepath.Join(s.T().TempDir(), "secret.txt")
+	s.writeTestFile(outsideFile, "secret", 0o644)
+	s.Require().NoError(os.Symlink(outsideFile, filepath.Join(dirCRLF, "escape.txt")))
+	s.Require().NoError(os.Symlink(filepath.Join(dirCRLF, "does-not-exist"), filepath.Join(dirCRLF, "broken.txt")))
+	s.Require().NoError(os.Symlink(dirCRLF, filepath.Join(dirCRLF, "loopdir")))
+
+	h1, err := HashDir(dirLF)
+	s.Require().NoError(err)
+	h2, err := HashDir(dirCRLF)
+	s.Require().NoError(err)
+
+	s.True(strings.HasPrefix(h1, "sha256:"))
+	s.Len(h1, len("sha256:")+64)
+	s.Equal(h1, h2, "expected CRLF and excluded files to produce identical hash")
+
+	// Verify binary files keep CRLF distinct from LF.
+	dirBinLF := s.T().TempDir()
+	s.writeTestFile(filepath.Join(dirBinLF, "SKILL.md"), "---\nname: alpha\n---\nline1\nline2\n", 0o644)
+	s.writeTestFile(filepath.Join(dirBinLF, "scripts", "run.sh"), "#!/bin/sh\necho hi\n", 0o755)
+	s.Require().NoError(os.WriteFile(filepath.Join(dirBinLF, "data.bin"), []byte{'A', 0x00, '\n', 'B'}, 0o644))
+
+	h3, err := HashDir(dirBinLF)
+	s.Require().NoError(err)
+	s.NotEqual(h1, h3, "expected binary CRLF change to alter hash")
+}
+
+func (s *ManagerSuite) TestCopySkillDirSecurityAndPermissions() {
+	src := s.T().TempDir()
+	s.writeTestFile(filepath.Join(src, "SKILL.md"), "---\nname: sec\n---\n", 0o644)
+	s.writeTestFile(filepath.Join(src, "bin", "tool.sh"), "#!/bin/sh\n", 0o755)
+	s.writeTestFile(filepath.Join(src, ".claude-plugin", "plugin.json"), `{}`, 0o644)
+
+	dst := filepath.Join(s.T().TempDir(), "out")
+	s.Require().NoError(CopySkillDir(src, dst))
+
+	info, err := os.Stat(filepath.Join(dst, "bin", "tool.sh"))
+	s.Require().NoError(err)
+	s.NotZero(info.Mode()&0o111, "expected executable bit preserved, got mode %v", info.Mode())
+
+	_, err = os.Stat(filepath.Join(dst, ".claude-plugin"))
+	s.ErrorIs(err, os.ErrNotExist)
+
+	// Symlink escaping src must be rejected.
+	outside := filepath.Join(s.T().TempDir(), "outside.txt")
+	s.writeTestFile(outside, "nope", 0o644)
+	s.Require().NoError(os.Symlink(outside, filepath.Join(src, "evil")))
+	s.Error(CopySkillDir(src, filepath.Join(s.T().TempDir(), "out2")))
+}
+
+func (s *ManagerSuite) TestEnsureSymlinkForceBehavior() {
+	dir := s.T().TempDir()
+	target1 := filepath.Join(dir, "store1")
+	target2 := filepath.Join(dir, "store2")
+	s.writeTestFile(filepath.Join(target1, "SKILL.md"), "1", 0o644)
+	s.writeTestFile(filepath.Join(target2, "SKILL.md"), "2", 0o644)
+
+	linkPath := filepath.Join(dir, "targets", "my-skill")
+	s.Require().NoError(EnsureSymlink(target1, linkPath, false))
+	// Idempotent when already pointing to target1.
+	s.Require().NoError(EnsureSymlink(target1, linkPath, false))
+	// Fails when pointing elsewhere and force=false.
+	s.Error(EnsureSymlink(target2, linkPath, false))
+	// Succeeds with force=true.
+	s.Require().NoError(EnsureSymlink(target2, linkPath, true))
+
+	got, err := os.Readlink(linkPath)
+	s.Require().NoError(err)
+	s.Equal(target2, got)
+}
+
+func (s *ManagerSuite) TestGlobalInstallLinkModeAndListAndRemove() {
+	mgr, paths, _ := s.newTestManager()
+	_, bareDir := s.initBareSkillRepo(map[string]string{
+		"skills/alpha/SKILL.md":       "---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n",
+		"skills/alpha/scripts/run.sh": "#!/bin/sh\necho alpha\n",
+		"skills/beta/SKILL.md":        "---\nname: beta\ndescription: Beta skill\n---\n# Beta\n",
+	})
+
+	ctx := context.Background()
+	res, err := mgr.Install(ctx, InstallRequest{
+		RawSource: bareDir,
+		Skills:    []string{"alpha"},
+		Scope:     config.ScopeGlobal,
+		Targets:   []string{"agents", "antigravity", "claude-code"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(res.Skills, 1)
+
+	rec := res.Skills[0]
+	s.Equal(ModeLink, rec.Mode)
+	s.Equal("global:alpha", rec.ID)
+	s.Require().Len(rec.Targets, 3)
+
+	for _, tr := range rec.Targets {
+		info, err := os.Lstat(tr.Path)
+		s.Require().NoError(err)
+		s.NotZero(info.Mode()&os.ModeSymlink, "expected symlink at %s", tr.Path)
+
+		target, err := os.Readlink(tr.Path)
+		s.Require().NoError(err)
+		s.Equal(rec.StorePath, target)
+	}
+
+	// List clean.
+	statuses, err := mgr.List(ctx, ListRequest{Scope: config.ScopeGlobal, CheckDirty: true})
+	s.Require().NoError(err)
+	s.Require().Len(statuses, 1)
+	s.False(statuses[0].Dirty)
+	s.False(statuses[0].Missing)
+
+	// Edit canonical store file -> Dirty=true.
+	s.writeTestFile(filepath.Join(rec.StorePath, "extra.txt"), "modified", 0o644)
+	statuses, err = mgr.List(ctx, ListRequest{Scope: config.ScopeGlobal, CheckDirty: true})
+	s.Require().NoError(err)
+	s.Require().Len(statuses, 1)
+	s.True(statuses[0].Dirty)
+
+	// Partial target removal keeps store dir and remaining targets.
+	remPartial, err := mgr.Remove(ctx, RemoveRequest{
+		Names:   []string{"alpha"},
+		Scope:   config.ScopeGlobal,
+		Targets: []string{"claude-code"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(remPartial.Items, 1)
+	s.False(remPartial.Items[0].RemovedFull)
+	s.DirExists(rec.StorePath)
+
+	// Full removal cleans up remaining targets and store dir.
+	remFull, err := mgr.Remove(ctx, RemoveRequest{
+		Names: []string{"alpha"},
+		Scope: config.ScopeGlobal,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(remFull.Items, 1)
+	s.True(remFull.Items[0].RemovedFull)
+	s.True(remFull.Items[0].RemovedStore)
+
+	_, err = os.Stat(rec.StorePath)
+	s.ErrorIs(err, os.ErrNotExist)
+
+	st, err := LoadGlobalState(paths.StateFile)
+	s.Require().NoError(err)
+	s.Empty(st.Skills)
+}
+
+func (s *ManagerSuite) TestProjectInstallDeduplicationSyncAndFrozen() {
+	mgr, paths, _ := s.newTestManager()
+	_, bareDir := s.initBareSkillRepo(map[string]string{
+		"skills/gamma/SKILL.md": "---\nname: gamma\ndescription: Gamma\n---\n# Gamma\n",
+	})
+
+	projectDir := s.T().TempDir()
+	ctx := context.Background()
+
+	// Both "agents" and "antigravity" resolve to ".agents/skills" in project scope!
+	res, err := mgr.Install(ctx, InstallRequest{
+		RawSource:   bareDir,
+		Skills:      []string{"gamma"},
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectDir,
+		Targets:     []string{"agents", "antigravity", "claude-code"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(res.Skills, 1)
+
+	rec := res.Skills[0]
+	s.Equal(ModeCopy, rec.Mode)
+	s.Require().Len(rec.Targets, 2)
+	s.Equal(".agents/skills/gamma", rec.Targets[0].Path)
+	s.Equal(".claude/skills/gamma", rec.Targets[1].Path)
+
+	// Verify project was registered in state.json.
+	st, err := LoadGlobalState(paths.StateFile)
+	s.Require().NoError(err)
+	s.Contains(st.Projects, filepath.Clean(projectDir))
+
+	// Delete target directories on disk, leaving only anskills.lock.json, and Sync.
+	s.Require().NoError(os.RemoveAll(filepath.Join(projectDir, ".agents")))
+	s.Require().NoError(os.RemoveAll(filepath.Join(projectDir, ".claude")))
+
+	syncRes, err := mgr.Sync(ctx, SyncRequest{
+		ProjectRoot: projectDir,
+		Frozen:      true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(syncRes.Items, 1)
+	s.Equal(rec.ContentHash, syncRes.Items[0].ContentHash)
+	s.FileExists(filepath.Join(projectDir, ".agents", "skills", "gamma", "SKILL.md"))
+	s.FileExists(filepath.Join(projectDir, ".claude", "skills", "gamma", "SKILL.md"))
+
+	// Tamper with lockfile hash -> Sync --frozen must return integrity error.
+	lock, err := LoadProjectLock(projectDir)
+	s.Require().NoError(err)
+	s.Require().Len(lock.Skills, 1)
+	lock.Skills[0].ContentHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	s.Require().NoError(SaveProjectLock(projectDir, lock))
+
+	_, err = mgr.Sync(ctx, SyncRequest{ProjectRoot: projectDir, Frozen: true})
+	s.Error(err)
+}
+
+func (s *ManagerSuite) TestCustomPathInstallModeOverridesAndPluginExtraction() {
+	mgr, _, _ := s.newTestManager()
+	_, bareDir := s.initBareSkillRepo(map[string]string{
+		".claude-plugin/marketplace.json":                         `{"name":"mkt","plugins":[{"name":"suite","source":"./plugins/suite"}]}`,
+		"plugins/suite/.claude-plugin/plugin.json":                `{"name":"suite","skills":["./skills/my-skill"]}`,
+		"plugins/suite/skills/my-skill/SKILL.md":                  "---\nname: my-skill\n---\n# My Skill\n",
+		"plugins/suite/skills/my-skill/.codex-plugin/plugin.json": `{"strip":"me"}`,
+	})
+
+	ctx := context.Background()
+	customCopyDir := filepath.Join(s.T().TempDir(), "custom-copy")
+	resCopy, err := mgr.Install(ctx, InstallRequest{
+		RawSource:   bareDir,
+		Plugins:     []string{"suite"},
+		RenameAs:    "renamed-skill",
+		CustomPaths: []string{customCopyDir},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(resCopy.Skills, 1)
+	s.Equal(config.ScopeCustom, resCopy.Skills[0].Scope)
+	s.Equal(ModeCopy, resCopy.Skills[0].Mode)
+
+	installedSkillDir := filepath.Join(customCopyDir, "renamed-skill")
+	s.FileExists(filepath.Join(installedSkillDir, "SKILL.md"))
+	_, err = os.Stat(filepath.Join(installedSkillDir, ".codex-plugin"))
+	s.ErrorIs(err, os.ErrNotExist)
+
+	// Custom path with --link override.
+	customLinkDir := filepath.Join(s.T().TempDir(), "custom-link")
+	resLink, err := mgr.Install(ctx, InstallRequest{
+		RawSource:   bareDir,
+		Plugins:     []string{"suite"},
+		CustomPaths: []string{customLinkDir},
+		Mode:        ModeLink,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(resLink.Skills, 1)
+	s.Equal(ModeLink, resLink.Skills[0].Mode)
+
+	linkPath := filepath.Join(customLinkDir, "my-skill")
+	info, err := os.Lstat(linkPath)
+	s.Require().NoError(err)
+	s.NotZero(info.Mode()&os.ModeSymlink, "expected symlink at %s", linkPath)
+}
+
+func (s *ManagerSuite) TestUpdateFlows() {
+	mgr, _, _ := s.newTestManager()
+	workDir, bareDir := s.initBareSkillRepo(map[string]string{
+		"skills/up/SKILL.md":  "---\nname: up\n---\nv1\n",
+		"skills/pin/SKILL.md": "---\nname: pin\n---\nv1\n",
+	})
+	s.runGit(workDir, "tag", "v1.0.0")
+	s.runGit(bareDir, "fetch", workDir, "refs/tags/v1.0.0:refs/tags/v1.0.0")
+
+	ctx := context.Background()
+
+	// Install "up" on default branch and "pin" pinned to tag v1.0.0.
+	resUp, err := mgr.Install(ctx, InstallRequest{
+		RawSource: bareDir,
+		Skills:    []string{"up"},
+		Scope:     config.ScopeGlobal,
+		Targets:   []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(resUp.Skills, 1)
+
+	_, err = mgr.Install(ctx, InstallRequest{
+		RawSource: bareDir,
+		Ref:       "v1.0.0",
+		Skills:    []string{"pin"},
+		Scope:     config.ScopeGlobal,
+		Targets:   []string{"agents"},
+	})
+	s.Require().NoError(err)
+
+	// Install a builtin skill too.
+	_, err = mgr.InstallBuiltin(ctx, BuiltinInstallRequest{
+		Name:    "helper",
+		FS:      fstest.MapFS{"SKILL.md": &fstest.MapFile{Data: []byte("---\nname: helper\n---\n"), Mode: 0o644}},
+		Scope:   config.ScopeGlobal,
+		Targets: []string{"agents"},
+	})
+	s.Require().NoError(err)
+
+	// Up-to-date check (no new commits).
+	upd1, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal})
+	s.Require().NoError(err)
+	statusByName := map[string]UpdateStatus{}
+	for _, it := range upd1.Items {
+		statusByName[it.Name] = it.Status
+	}
+	s.Equal(StatusUpToDate, statusByName["up"])
+	s.Equal(StatusPinned, statusByName["pin"])
+	s.Equal(StatusSkippedBuiltin, statusByName["helper"])
+
+	// Push a new commit updating both skills + move v2.0.0 tag.
+	s.writeTestFile(filepath.Join(workDir, "skills", "up", "SKILL.md"), "---\nname: up\n---\nv2\n", 0o644)
+	s.writeTestFile(filepath.Join(workDir, "skills", "pin", "SKILL.md"), "---\nname: pin\n---\nv2\n", 0o644)
+	s.runGit(workDir, "add", ".")
+	s.runGit(workDir, "commit", "-m", "v2")
+	s.runGit(workDir, "tag", "v2.0.0")
+	s.runGit(workDir, "push", "origin", "HEAD", "--tags")
+
+	// DryRun reports update_available without mutating disk.
+	updDry, err := mgr.Update(ctx, UpdateRequest{
+		Names:  []string{"up"},
+		Scope:  config.ScopeGlobal,
+		DryRun: true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updDry.Items, 1)
+	s.Equal(StatusUpdateAvailable, updDry.Items[0].Status)
+
+	dataAfterDry, err := os.ReadFile(filepath.Join(resUp.Skills[0].StorePath, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(dataAfterDry), "v1")
+
+	// Dirty local edit causes Update to skip with StatusDirty unless Force=true.
+	s.writeTestFile(filepath.Join(resUp.Skills[0].StorePath, "SKILL.md"), "---\nname: up\n---\nlocal-edit\n", 0o644)
+	updDirty, err := mgr.Update(ctx, UpdateRequest{Names: []string{"up"}, Scope: config.ScopeGlobal})
+	s.Require().NoError(err)
+	s.Require().Len(updDirty.Items, 1)
+	s.Equal(StatusDirty, updDirty.Items[0].Status)
+
+	// Force=true updates dirty skill to v2.
+	updForce, err := mgr.Update(ctx, UpdateRequest{Names: []string{"up"}, Scope: config.ScopeGlobal, Force: true})
+	s.Require().NoError(err)
+	s.Require().Len(updForce.Items, 1)
+	s.Equal(StatusUpdated, updForce.Items[0].Status)
+
+	dataAfterForce, err := os.ReadFile(filepath.Join(resUp.Skills[0].StorePath, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(dataAfterForce), "v2")
+
+	// RefOverride updates pinned skill to v2.0.0.
+	updRef, err := mgr.Update(ctx, UpdateRequest{
+		Names:       []string{"pin"},
+		Scope:       config.ScopeGlobal,
+		RefOverride: "v2.0.0",
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updRef.Items, 1)
+	s.Equal(StatusUpdated, updRef.Items[0].Status)
+}
+
+func (s *ManagerSuite) TestInstallBuiltinFromMapFS() {
+	mgr, _, _ := s.newTestManager()
+	ctx := context.Background()
+
+	memFS := fstest.MapFS{
+		"SKILL.md": &fstest.MapFile{
+			Data: []byte("---\nname: built-in-one\ndescription: Embedded\n---\n# Builtin\n"),
+			Mode: 0o644,
+		},
+		"scripts/check.sh": &fstest.MapFile{
+			Data: []byte("#!/bin/sh\nexit 0\n"),
+			Mode: 0o755,
+		},
+	}
+
+	projectDir := s.T().TempDir()
+	res, err := mgr.InstallBuiltin(ctx, BuiltinInstallRequest{
+		Name:        "built-in-one",
+		FS:          memFS,
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectDir,
+		Targets:     []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(res.Skills, 1)
+	s.Equal("builtin", res.Skills[0].Source.Provider)
+
+	scriptInfo, err := os.Stat(filepath.Join(projectDir, ".agents", "skills", "built-in-one", "scripts", "check.sh"))
+	s.Require().NoError(err)
+	s.NotZero(scriptInfo.Mode()&0o111, "expected executable bit preserved, got mode %v", scriptInfo.Mode())
+
+	statuses, err := mgr.List(ctx, ListRequest{
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectDir,
+		CheckDirty:  true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(statuses, 1)
+	s.False(statuses[0].Dirty)
+	s.False(statuses[0].Missing)
+}
+
+func (s *ManagerSuite) TestDiscoverAndAllProjectsAndCommitPinUpdate() {
+	mgr, _, _ := s.newTestManager()
+	workDir, bareDir := s.initBareSkillRepo(map[string]string{
+		"skills/proj-skill/SKILL.md": "---\nname: proj-skill\n---\nv1\n",
+		"skills/pin-sha/SKILL.md":    "---\nname: pin-sha\n---\nv1\n",
+	})
+	firstCommit := strings.TrimSpace(s.runGitOutput(workDir, "rev-parse", "HEAD"))
+
+	ctx := context.Background()
+	disc, err := mgr.Discover(ctx, bareDir, source.ParseOptions{}, discover.Options{})
+	s.Require().NoError(err)
+	s.Equal(firstCommit, disc.HeadCommit)
+	s.Len(disc.Skills, 2)
+
+	projDir := s.T().TempDir()
+	_, err = mgr.Install(ctx, InstallRequest{
+		RawSource:   bareDir,
+		Skills:      []string{"proj-skill"},
+		Scope:       config.ScopeProject,
+		ProjectRoot: projDir,
+		Targets:     []string{"agents"},
+	})
+	s.Require().NoError(err)
+
+	_, err = mgr.Install(ctx, InstallRequest{
+		RawSource: bareDir,
+		Ref:       firstCommit[:7],
+		Skills:    []string{"pin-sha"},
+		Scope:     config.ScopeGlobal,
+		Targets:   []string{"agents"},
+	})
+	s.Require().NoError(err)
+
+	// Push commit v2.
+	s.writeTestFile(filepath.Join(workDir, "skills", "proj-skill", "SKILL.md"), "---\nname: proj-skill\n---\nv2\n", 0o644)
+	s.writeTestFile(filepath.Join(workDir, "skills", "pin-sha", "SKILL.md"), "---\nname: pin-sha\n---\nv2\n", 0o644)
+	s.runGit(workDir, "add", ".")
+	s.runGit(workDir, "commit", "-m", "v2")
+	s.runGit(workDir, "push", "origin", "HEAD")
+
+	upd, err := mgr.Update(ctx, UpdateRequest{AllProjects: true})
+	s.Require().NoError(err)
+	byName := make(map[string]UpdateStatus)
+	for _, it := range upd.Items {
+		byName[it.Name] = it.Status
+	}
+	s.Equal(StatusUpdated, byName["proj-skill"])
+	s.Equal(StatusPinned, byName["pin-sha"])
+}
+
+func (s *ManagerSuite) newTestManager() (*Manager, config.Paths, string) {
+	s.T().Helper()
+	root := s.T().TempDir()
+	home := filepath.Join(root, "home")
+	dataDir := filepath.Join(root, "data")
+	paths := config.Paths{
+		ConfigFile: filepath.Join(root, "config.json"),
+		DataDir:    dataDir,
+		StoreDir:   filepath.Join(dataDir, "store"),
+		StateFile:  filepath.Join(dataDir, "state.json"),
+		LogFile:    filepath.Join(dataDir, "auto-update.log"),
+	}
+	cfg := config.Default()
+	cfg.Targets = map[string]config.TargetConfig{
+		"agents": {
+			ProjectDir: ".agents/skills",
+			GlobalDir:  filepath.Join(home, ".agents", "skills"),
+		},
+		"claude-code": {
+			ProjectDir: ".claude/skills",
+			GlobalDir:  filepath.Join(home, ".claude", "skills"),
+		},
+		"antigravity": {
+			ProjectDir: ".agents/skills",
+			GlobalDir:  filepath.Join(home, ".gemini", "config", "skills"),
+		},
+	}
+	return NewManager(cfg, paths, nil), paths, home
+}
+
+func (s *ManagerSuite) initBareSkillRepo(files map[string]string) (workDir, bareDir string) {
+	s.T().Helper()
+	base := s.T().TempDir()
+	bareDir = filepath.Join(base, "remote.git")
+	workDir = filepath.Join(base, "work")
+
+	s.runGit(base, "init", "--bare", bareDir)
+	s.runGit(base, "clone", bareDir, workDir)
+	s.runGit(workDir, "config", "user.name", "Test User")
+	s.runGit(workDir, "config", "user.email", "test@example.com")
+	s.runGit(workDir, "checkout", "-b", "main")
+
+	for rel, content := range files {
+		mode := os.FileMode(0o644)
+		if strings.HasSuffix(rel, ".sh") {
+			mode = 0o755
+		}
+		s.writeTestFile(filepath.Join(workDir, filepath.FromSlash(rel)), content, mode)
+	}
+
+	s.runGit(workDir, "add", ".")
+	s.runGit(workDir, "commit", "-m", "initial commit")
+	s.runGit(workDir, "push", "-u", "origin", "main")
+	s.runGit(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	return workDir, bareDir
+}
+
+func (s *ManagerSuite) writeTestFile(path, content string, mode os.FileMode) {
+	s.T().Helper()
+	s.Require().NoError(os.MkdirAll(filepath.Dir(path), 0o755))
+	s.Require().NoError(os.WriteFile(path, []byte(content), mode))
+	s.Require().NoError(os.Chmod(path, mode))
+}
+
+func (s *ManagerSuite) runGit(dir string, args ...string) {
+	s.T().Helper()
+	_ = s.runGitOutput(dir, args...)
+}
+
+func (s *ManagerSuite) runGitOutput(dir string, args ...string) string {
+	s.T().Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	s.Require().NoError(cmd.Run(), "git %v in %s failed:\n%s", args, dir, out.String())
+	return out.String()
+}
