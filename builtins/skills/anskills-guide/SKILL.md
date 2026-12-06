@@ -79,6 +79,7 @@ anskills add owner/monorepo --subpath packages/skills --skill reviewer --as team
   - `--target agents`
   - `--target claude-code`
   - `--target antigravity`
+  - `--target alma`
   - Combine multiple `--target` flags to install into several tools at once; custom targets added via `anskills config target add` (such as `codex`) work here too.
 - **Custom target directory**: `--path <dir>` installs directly to a custom path instead of a preset target.
 - **Install mode overrides**:
@@ -126,6 +127,33 @@ anskills sync --frozen
 ```
 
 Use `--frozen` in CI or fresh checkouts to reproduce the exact locked commits recorded in `anskills.lock.json` without drifting.
+
+### Manage target directories for installed skills
+
+Add, remove, or replace target directories on already-installed skills without re-fetching from Git:
+
+```bash
+# Add another tool target or custom path in the same scope
+anskills target add <name> -g -t claude-code --json
+anskills target add <name> -g --path ~/my-skills --json
+
+# Apply to all global skills at once
+anskills target add --all -g -t claude-code --json
+
+# Deploy an installed global skill into the current project (creates a project lock entry)
+anskills target add <name> -g --to-scope project -t agents --json
+
+# Replace a skill's targets with an exact set
+anskills target set <name> -g -t agents -t claude-code --json
+
+# Remove a specific target without uninstalling the skill
+anskills target remove <name> -g -t claude-code --json
+```
+
+Notes:
+- `--scope` / `-g` / `-p` locates the source skill; `--to-scope <global|project|custom>` deploys to a different scope.
+- `target remove` and `target set` refuse to leave a skill with zero targets (use `anskills remove` to uninstall).
+- When a skill name exists in multiple scopes, pass `--scope` or the full ID (e.g. `global:<name>`, `project:<name>`).
 
 ### Remove a skill
 

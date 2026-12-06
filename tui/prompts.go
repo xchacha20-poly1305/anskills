@@ -19,6 +19,7 @@ type MainAction string
 const (
 	ActionAdd        MainAction = "add"
 	ActionList       MainAction = "list"
+	ActionTarget     MainAction = "target"
 	ActionUpdate     MainAction = "update"
 	ActionRemove     MainAction = "remove"
 	ActionSync       MainAction = "sync"
@@ -27,6 +28,24 @@ const (
 	ActionConfig     MainAction = "config"
 	ActionQuit       MainAction = "quit"
 )
+
+// TargetAction represents an operation chosen in the interactive target manager.
+type TargetAction string
+
+const (
+	TargetActionSet     TargetAction = "set"
+	TargetActionAddPath TargetAction = "add-path"
+	TargetActionRemove  TargetAction = "remove"
+	TargetActionDeploy  TargetAction = "deploy"
+)
+
+// TargetChoice represents a selectable target or custom path entry in interactive prompts.
+type TargetChoice struct {
+	Label    string
+	Value    string
+	IsCustom bool
+	Selected bool
+}
 
 // ScopeSelection captures the user's chosen installation scope and destination targets or paths.
 type ScopeSelection struct {
@@ -65,6 +84,7 @@ func PickMainAction() (MainAction, error) {
 		Options(
 			huh.NewOption("Add skills from repository or URL", ActionAdd),
 			huh.NewOption("List installed skills", ActionList),
+			huh.NewOption("Manage targets for installed skills", ActionTarget),
 			huh.NewOption("Update installed skills", ActionUpdate),
 			huh.NewOption("Remove installed skills", ActionRemove),
 			huh.NewOption("Sync skills from lockfile or store", ActionSync),
@@ -285,6 +305,98 @@ func SelectInstalledSkills(title string, items []InstalledItem) ([]string, error
 		return nil, err
 	}
 	return selected, nil
+}
+
+// PickTargetAction prompts the user to choose a target management action for selected skills.
+func PickTargetAction(skillCount int) (TargetAction, error) {
+	action := TargetActionSet
+	desc := fmt.Sprintf("Choose how to update targets for %d selected skill(s)", skillCount)
+	field := huh.NewSelect[TargetAction]().
+		Title("Target action").
+		Description(subtleStyle.Render(desc)).
+		Value(&action).
+		Options(
+			huh.NewOption("Adjust targets in current scope (add / remove via checklist)", TargetActionSet),
+			huh.NewOption("Add custom directory path(s)", TargetActionAddPath),
+			huh.NewOption("Remove target(s) or path(s)", TargetActionRemove),
+			huh.NewOption("Deploy to another scope (global / project / custom)", TargetActionDeploy),
+		)
+
+	if err := runInlineField(field); err != nil {
+		return "", err
+	}
+	return action, nil
+}
+
+// SelectTargetChoices prompts the user to multi-select from a prepared list of target choices.
+func SelectTargetChoices(title, description string, choices []TargetChoice) ([]TargetChoice, error) {
+	if len(choices) == 0 {
+		return nil, errors.New("no targets available to select")
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "Select targets"
+	}
+	if strings.TrimSpace(description) == "" {
+		description = "Space to toggle, enter to confirm"
+	}
+
+	var preselected []int
+	options := make([]huh.Option[int], 0, len(choices))
+	for i, c := range choices {
+		if c.Selected {
+			preselected = append(preselected, i)
+		}
+		options = append(options, huh.NewOption(c.Label, i).Selected(c.Selected))
+	}
+
+	selectedIndices := preselected
+	field := huh.NewMultiSelect[int]().
+		Title(title).
+		Description(subtleStyle.Render(description)).
+		Value(&selectedIndices).
+		Options(options...).
+		Validate(func(indices []int) error {
+			if len(indices) == 0 {
+				return errors.New("select at least one target")
+			}
+			return nil
+		})
+
+	if err := runInlineField(field); err != nil {
+		return nil, err
+	}
+
+	selected := make([]TargetChoice, 0, len(selectedIndices))
+	for _, idx := range selectedIndices {
+		if idx >= 0 && idx < len(choices) {
+			selected = append(selected, choices[idx])
+		}
+	}
+	return selected, nil
+}
+
+// PromptCustomPaths prompts the user for one or more comma-separated destination directories.
+func PromptCustomPaths(title string) ([]string, error) {
+	if strings.TrimSpace(title) == "" {
+		title = "Custom destination directories"
+	}
+	var rawPaths string
+	field := huh.NewInput().
+		Title(title).
+		Description(subtleStyle.Render("Comma-separated paths (e.g. ./skills, ~/my-skills)")).
+		Placeholder("/path/to/skills, ./other-skills").
+		Value(&rawPaths).
+		Validate(func(s string) error {
+			if len(ParseCommaPaths(s)) == 0 {
+				return errors.New("enter at least one destination directory")
+			}
+			return nil
+		})
+
+	if err := runInlineField(field); err != nil {
+		return nil, err
+	}
+	return ParseCommaPaths(rawPaths), nil
 }
 
 // PromptAutoUpdateConfig runs an inline form to configure auto-update schedule settings.

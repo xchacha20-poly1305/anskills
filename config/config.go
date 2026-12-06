@@ -101,6 +101,10 @@ func Default() *Config {
 				ProjectDir: ".agents/skills",
 				GlobalDir:  "~/.gemini/config/skills",
 			},
+			"alma": {
+				ProjectDir: ".alma/skills",
+				GlobalDir:  "~/.config/alma/skills",
+			},
 		},
 		AutoUpdate: AutoUpdateConfig{
 			Enabled:         false,

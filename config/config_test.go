@@ -123,7 +123,7 @@ func (s *ConfigSuite) TestDefault() {
 		}
 	}
 
-	for _, tgt := range []string{"agents", "claude-code", "antigravity"} {
+	for _, tgt := range []string{"agents", "claude-code", "antigravity", "alma"} {
 		tc, ok := cfg.Targets[tgt]
 		s.Assert().True(ok, "missing built-in target %q", tgt)
 		if ok {
@@ -383,6 +383,19 @@ func (s *ConfigSuite) TestResolveTargetDir() {
 			scope:       ScopeProject,
 			projectRoot: projectRoot,
 			want:        filepath.Join(projectRoot, ".agents", "skills"),
+		},
+		{
+			name:   "alma global",
+			target: "alma",
+			scope:  ScopeGlobal,
+			want:   filepath.Join(fakeHome, ".config", "alma", "skills"),
+		},
+		{
+			name:        "alma project",
+			target:      "alma",
+			scope:       ScopeProject,
+			projectRoot: projectRoot,
+			want:        filepath.Join(projectRoot, ".alma", "skills"),
 		},
 		{
 			name:          "custom target with env var",

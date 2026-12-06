@@ -74,6 +74,7 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(
 		newAddCmd(app),
 		newListCmd(app),
+		newTargetCmd(app),
 		newUpdateCmd(app),
 		newRemoveCmd(app),
 		newSyncCmd(app),
@@ -160,6 +161,8 @@ func (a *appContext) runInteractiveMenu(cmd *cobra.Command) error {
 			actionErr = runAdd(cmd, a, nil, &addOptions{})
 		case tui.ActionList:
 			actionErr = runList(cmd, a, &listOptions{scope: "all", checkDirty: true})
+		case tui.ActionTarget:
+			actionErr = runTargetInteractive(cmd, a, nil, "")
 		case tui.ActionUpdate:
 			actionErr = runUpdate(cmd, a, nil, &updateOptions{})
 		case tui.ActionRemove:
