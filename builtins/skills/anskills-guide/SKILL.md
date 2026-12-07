@@ -86,6 +86,35 @@ anskills add owner/monorepo --subpath packages/skills --skill reviewer --as team
   - `--link` forces symlinking from the canonical store.
   - `--copy` forces copying files instead of symlinking.
 
+### Installing from CLI commands (`--cmd` or `-- <argv...>`)
+
+Skills generated or installed by local CLI tools (such as `gh`, `nlm`, `uvx hf`, or `android`) can be added directly using either a shell command (`--cmd`) or direct argv (`-- <prog> [args...]`):
+
+- **Directory / cwd mode (default, `--cmd-mode dir`)**: runs the command in a temporary staging directory (`cwd` = staging dir, `ANSKILLS_DIR` = staging dir, `{dir}` placeholder replaced with the staging path), recursively discovers `SKILL.md` files (deduplicating internal symlinks), and falls back to extracting `.zip` archives if no `SKILL.md` is found directly.
+- **Stdout mode (`--stdout` or `--cmd-mode stdout`)**: captures stdout as `SKILL.md`. If stdout has no YAML frontmatter `name`, pass `--as <name>`.
+- **Isolated HOME mode (`--cmd-mode home`)**: overrides `HOME` and `CLAUDE_CONFIG_DIR` to the staging directory for CLIs that only install to user-level directories.
+- **Extra options**: `--cmd-env KEY=VALUE` (repeatable, persisted for updates/sync) and `--cmd-timeout <duration>` (default `2m`).
+
+Examples:
+
+```bash
+# CLI accepting a target directory ({dir} placeholder)
+anskills add -g -y --json -- gh skill install owner/repo my-skill --dir {dir} --force
+anskills add -g -y --json -- uvx hf skills add --dest {dir} --force
+anskills add -g -y --json -- android skills add android-cli --project={dir}
+
+# CLI installing into current working directory (cwd)
+anskills add -g -y --json -- nlm skill install agents --level project
+
+# CLI printing SKILL.md to stdout
+anskills add --stdout -g -y --json -- nlm skill show
+anskills add --stdout -g -y --json -- uvx hf skills preview
+
+# Shell command with .zip fallback or isolated HOME
+anskills add -g -y --json --cmd 'nlm skill package --output {dir}'
+anskills add --cmd-mode home -g -y --json --cmd 'my-cli skills install'
+```
+
 ### Version pinning
 
 Pin a branch, tag, or commit using `@<ref>` on the source or via `--ref`:
@@ -126,7 +155,7 @@ Important update behaviors:
 anskills sync --frozen
 ```
 
-Use `--frozen` in CI or fresh checkouts to reproduce the exact locked commits recorded in `anskills.lock.json` without drifting.
+Use `--frozen` in CI or fresh checkouts to reproduce the exact locked commits/hashes recorded in `anskills.lock.json` without drifting. If the lockfile contains `command`-sourced skills, `anskills sync` refuses to execute them by default for safety; pass `--allow-commands` explicitly (or approve interactively) to run them.
 
 ### Manage target directories for installed skills
 

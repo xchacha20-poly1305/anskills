@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/xchacha20-poly1305/anskills/config"
 	"github.com/xchacha20-poly1305/anskills/discover"
+	"github.com/xchacha20-poly1305/anskills/source"
 )
 
 // MainAction represents an action chosen from the interactive main menu.
@@ -28,6 +29,20 @@ const (
 	ActionConfig     MainAction = "config"
 	ActionQuit       MainAction = "quit"
 )
+
+// SourceKind identifies whether an interactive add uses a Git/local source or a CLI command.
+type SourceKind string
+
+const (
+	SourceKindRepo    SourceKind = "repo"
+	SourceKindCommand SourceKind = "command"
+)
+
+// CommandPromptResult captures the command string and capture mode chosen interactively.
+type CommandPromptResult struct {
+	Shell string
+	Mode  source.CommandMode
+}
 
 // TargetAction represents an operation chosen in the interactive target manager.
 type TargetAction string
@@ -82,7 +97,7 @@ func PickMainAction() (MainAction, error) {
 		Description(subtleStyle.Render("Choose an action")).
 		Value(&action).
 		Options(
-			huh.NewOption("Add skills from repository or URL", ActionAdd),
+			huh.NewOption("Add skills from repository, path, or CLI command", ActionAdd),
 			huh.NewOption("List installed skills", ActionList),
 			huh.NewOption("Manage targets for installed skills", ActionTarget),
 			huh.NewOption("Update installed skills", ActionUpdate),
@@ -124,6 +139,96 @@ func PromptSource(defaultProvider string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(source), nil
+}
+
+// SelectSourceKind asks whether to add skills from a Git repository/local path
+// or from a local CLI command.
+func SelectSourceKind() (SourceKind, error) {
+	kind := SourceKindRepo
+	field := huh.NewSelect[SourceKind]().
+		Title("Skill source type").
+		Description(subtleStyle.Render("Choose where to load skills from")).
+		Value(&kind).
+		Options(
+			huh.NewOption("Git repository, URL, or local path", SourceKindRepo),
+			huh.NewOption("CLI command (e.g. gh, nlm, uvx hf, android)", SourceKindCommand),
+		)
+
+	if err := runInlineField(field); err != nil {
+		return "", err
+	}
+	return kind, nil
+}
+
+// PromptCommandSource prompts for a CLI command and output capture mode.
+func PromptCommandSource() (CommandPromptResult, error) {
+	mode := source.CommandModeDir
+	modeField := huh.NewSelect[source.CommandMode]().
+		Title("Command capture mode").
+		Description(subtleStyle.Render("Choose how the CLI outputs skills")).
+		Value(&mode).
+		Options(
+			huh.NewOption("Directory / cwd (supports {dir} placeholder and .zip fallback)", source.CommandModeDir),
+			huh.NewOption("Stdout (command prints SKILL.md directly to stdout)", source.CommandModeStdout),
+			huh.NewOption("Isolated HOME (overrides HOME & CLAUDE_CONFIG_DIR to temp dir)", source.CommandModeHome),
+		)
+
+	if err := runInlineField(modeField); err != nil {
+		return CommandPromptResult{}, err
+	}
+
+	var shellCmd string
+	placeholder := "nlm skill install agents --level project  or  uvx hf skills add --dest {dir}"
+	if mode == source.CommandModeStdout {
+		placeholder = "nlm skill show  or  uvx hf skills preview"
+	} else if mode == source.CommandModeHome {
+		placeholder = "my-cli skills install --global"
+	}
+
+	cmdField := huh.NewInput().
+		Title("CLI command").
+		Description(subtleStyle.Render("Shell command to run (use {dir} for temp output directory)")).
+		Placeholder(placeholder).
+		Value(&shellCmd).
+		Validate(func(s string) error {
+			if strings.TrimSpace(s) == "" {
+				return errors.New("command cannot be empty")
+			}
+			return nil
+		})
+
+	if err := runInlineField(cmdField); err != nil {
+		return CommandPromptResult{}, err
+	}
+
+	return CommandPromptResult{
+		Shell: strings.TrimSpace(shellCmd),
+		Mode:  mode,
+	}, nil
+}
+
+// ConfirmSyncCommands displays the exact lockfile commands and asks for explicit approval.
+func ConfirmSyncCommands(commands []string) (bool, error) {
+	var b strings.Builder
+	b.WriteString("anskills.lock.json contains command-sourced skills that will execute:\n")
+	for _, c := range commands {
+		b.WriteString("  - ")
+		b.WriteString(c)
+		b.WriteByte('\n')
+	}
+
+	confirmed := false
+	field := huh.NewConfirm().
+		Title("Allow running lockfile commands?").
+		Description(subtleStyle.Render(strings.TrimRight(b.String(), "\n"))).
+		Affirmative("Allow and run").
+		Negative("Cancel").
+		Value(&confirmed)
+
+	if err := runInlineField(field); err != nil {
+		return false, err
+	}
+	return confirmed, nil
 }
 
 // SelectSkills prompts the user to select one or more discovered skills.

@@ -487,6 +487,130 @@ func (s *ManagerSuite) TestDiscoverAndAllProjectsAndCommitPinUpdate() {
 	s.Equal(StatusPinned, byName["pin-sha"])
 }
 
+func (s *ManagerSuite) TestCommandInstallUpdateAndSync() {
+	ctx := context.Background()
+	mgr, _, _ := s.newTestManager()
+
+	// Create a script that generates two skills from a version file so we can
+	// verify single grouped execution, update detection, and sync security.
+	scriptDir := s.T().TempDir()
+	versionFile := filepath.Join(scriptDir, "version.txt")
+	counterFile := filepath.Join(scriptDir, "runs.txt")
+	s.writeTestFile(versionFile, "v1", 0o644)
+
+	genScript := filepath.Join(scriptDir, "gen.sh")
+	s.writeTestFile(genScript, `#!/bin/sh
+set -e
+out="$1"
+ver=$(cat "`+versionFile+`")
+echo x >> "`+counterFile+`"
+mkdir -p "$out/skills/alpha" "$out/skills/beta"
+printf '%s\n' '---' 'name: alpha' '---' "alpha $ver" > "$out/skills/alpha/SKILL.md"
+printf '%s\n' '---' 'name: beta' '---' "beta $ver" > "$out/skills/beta/SKILL.md"
+`, 0o755)
+
+	cmdSpec := source.CommandSpec{
+		Argv: []string{genScript, "{dir}"},
+		Mode: source.CommandModeDir,
+	}
+
+	disc, err := mgr.DiscoverCommand(ctx, cmdSpec, discover.Options{})
+	s.Require().NoError(err)
+	s.Require().Len(disc.Skills, 2)
+	s.Equal("command", disc.Spec.Provider)
+
+	// Install both skills into project scope.
+	projectRoot := filepath.Join(s.T().TempDir(), "proj")
+	s.Require().NoError(os.MkdirAll(projectRoot, 0o755))
+
+	inst, err := mgr.InstallCommand(ctx, CommandInstallRequest{
+		Command:     cmdSpec,
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectRoot,
+		Targets:     []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(inst.Skills, 2)
+	s.Equal("command", inst.Skills[0].Source.Provider)
+	s.Require().NotNil(inst.Skills[0].Source.Command)
+
+	// Reset counter, then run Update (should be up-to-date, executed ONCE for both skills).
+	s.Require().NoError(os.Remove(counterFile))
+	upd, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeProject, ProjectRoot: projectRoot})
+	s.Require().NoError(err)
+	s.Require().Len(upd.Items, 2)
+	for _, it := range upd.Items {
+		s.Equal(StatusUpToDate, it.Status)
+	}
+	runsData, err := os.ReadFile(counterFile)
+	s.Require().NoError(err)
+	s.Equal(1, strings.Count(string(runsData), "\n"), "grouped command skills should execute command once")
+
+	// Bump version -> dry-run reports update-available.
+	s.writeTestFile(versionFile, "v2", 0o644)
+	dryUpd, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeProject, ProjectRoot: projectRoot, DryRun: true})
+	s.Require().NoError(err)
+	for _, it := range dryUpd.Items {
+		s.Equal(StatusUpdateAvailable, it.Status)
+	}
+
+	// Dirty one skill -> dirty skipped, the other updated.
+	alphaPath := filepath.Join(projectRoot, ".agents", "skills", "alpha", "SKILL.md")
+	s.writeTestFile(alphaPath, "locally modified\n", 0o644)
+
+	realUpd, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeProject, ProjectRoot: projectRoot})
+	s.Require().NoError(err)
+	byName := make(map[string]UpdateStatus)
+	for _, it := range realUpd.Items {
+		byName[it.Name] = it.Status
+	}
+	s.Equal(StatusDirty, byName["alpha"])
+	s.Equal(StatusUpdated, byName["beta"])
+
+	// Sync without AllowCommands must refuse.
+	_, err = mgr.Sync(ctx, SyncRequest{ProjectRoot: projectRoot})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "--allow-commands")
+
+	// Sync with AllowCommands and Force succeeds (even when alpha was v1 in lockfile, let's test frozen mismatch first).
+	_, err = mgr.Sync(ctx, SyncRequest{ProjectRoot: projectRoot, AllowCommands: true, Frozen: true, Force: true})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "integrity mismatch")
+
+	// Sync with AllowCommands + Force (non-frozen) restores both skills.
+	syncRes, err := mgr.Sync(ctx, SyncRequest{ProjectRoot: projectRoot, AllowCommands: true, Force: true})
+	s.Require().NoError(err)
+	s.Require().Len(syncRes.Items, 2)
+}
+
+func (s *ManagerSuite) TestCommandStdoutNamelessRequiresAs() {
+	ctx := context.Background()
+	mgr, _, _ := s.newTestManager()
+
+	cmdSpec := source.CommandSpec{
+		Shell: `printf '# Plain markdown without frontmatter\n'`,
+		Mode:  source.CommandModeStdout,
+	}
+
+	_, err := mgr.InstallCommand(ctx, CommandInstallRequest{
+		Command: cmdSpec,
+		Scope:   config.ScopeGlobal,
+		Targets: []string{"agents"},
+	})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "--as")
+
+	inst, err := mgr.InstallCommand(ctx, CommandInstallRequest{
+		Command:  cmdSpec,
+		RenameAs: "custom-stdout",
+		Scope:    config.ScopeGlobal,
+		Targets:  []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(inst.Skills, 1)
+	s.Equal("custom-stdout", inst.Skills[0].Name)
+}
+
 func (s *ManagerSuite) newTestManager() (*Manager, config.Paths, string) {
 	s.T().Helper()
 	root := s.T().TempDir()

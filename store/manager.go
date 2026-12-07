@@ -103,6 +103,42 @@ func (m *Manager) Discover(ctx context.Context, rawSource string, parseOpts sour
 	}, nil
 }
 
+// DiscoverCommand executes cmdSpec in a temporary staging directory, discovers
+// available skills, and cleans up the staging directory before returning.
+func (m *Manager) DiscoverCommand(ctx context.Context, cmdSpec source.CommandSpec, discOpts discover.Options) (*DiscoverResult, error) {
+	session, err := source.RunCommand(ctx, cmdSpec, m.Verbose)
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+
+	skills, err := discover.Discover(ctx, session, discOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	return &DiscoverResult{
+		Spec:   session.Command().Spec(),
+		Skills: skills,
+	}, nil
+}
+
+// CommandInstallRequest configures installing one or more skills from a CLI command.
+type CommandInstallRequest struct {
+	Command     source.CommandSpec
+	Skills      []string
+	Plugins     []string
+	Subpaths    []string
+	IncludeAll  bool
+	RenameAs    string
+	Scope       config.Scope
+	ProjectRoot string
+	Targets     []string
+	CustomPaths []string
+	Mode        InstallMode
+	Force       bool
+}
+
 // InstallRequest configures installing one or more skills from a Git source.
 type InstallRequest struct {
 	RawSource   string
@@ -272,6 +308,110 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	return &InstallResult{
 		Spec:   spec,
 		Commit: headCommit,
+		Skills: records,
+	}, nil
+}
+
+// InstallCommand executes req.Command in a temporary staging directory, selects
+// matching skills, installs them, and updates state/lockfiles.
+func (m *Manager) InstallCommand(ctx context.Context, req CommandInstallRequest) (*InstallResult, error) {
+	plan, err := m.resolveInstallPlan(req.Scope, req.ProjectRoot, req.Targets, req.CustomPaths, req.Mode)
+	if err != nil {
+		return nil, err
+	}
+
+	session, err := source.RunCommand(ctx, req.Command, m.Verbose)
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+
+	normCmd := session.Command()
+	spec := normCmd.Spec()
+
+	discovered, err := discover.Discover(ctx, session, discover.Options{
+		IncludeAll: req.IncludeAll,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(discovered) == 0 {
+		return nil, fmt.Errorf("no skills found in output of command %q", normCmd.DisplayName())
+	}
+
+	selected, err := discover.Select(discovered, discover.Filter{
+		Skills:   req.Skills,
+		Plugins:  req.Plugins,
+		Subpaths: req.Subpaths,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("no skills selected from command %q", normCmd.DisplayName())
+	}
+
+	if req.RenameAs != "" && len(selected) != 1 {
+		return nil, fmt.Errorf("--as (%q) is only valid when installing a single skill (selected %d)", req.RenameAs, len(selected))
+	}
+
+	if normCmd.Mode == source.CommandModeStdout && req.RenameAs == "" {
+		rawSkillMD, readErr := os.ReadFile(filepath.Join(session.Dir(), "SKILL.md"))
+		if readErr == nil {
+			fm, fmErr := discover.ParseFrontmatter(rawSkillMD)
+			if fmErr == nil && strings.TrimSpace(fm.Name) == "" {
+				return nil, errors.New("command stdout has no YAML frontmatter name; specify --as <name>")
+			}
+		}
+	}
+
+	installNames := make([]string, len(selected))
+	usedNames := make(map[string]bool, len(selected))
+	for i, skill := range selected {
+		name := skill.Name
+		if req.RenameAs != "" {
+			name = req.RenameAs
+		}
+		if err := validateInstallName(name); err != nil {
+			return nil, err
+		}
+		if usedNames[name] {
+			return nil, fmt.Errorf("multiple selected skills share install name %q; select a single skill or rename with --as", name)
+		}
+		usedNames[name] = true
+		installNames[i] = name
+	}
+
+	now := time.Now().UTC()
+	records := make([]SkillRecord, 0, len(selected))
+
+	for i, skill := range selected {
+		installName := installNames[i]
+		srcDir := repoSubpathDir(session.Dir(), skill.Subpath)
+
+		cmdCopy := normCmd.Normalized()
+		srcRec := SourceRecord{
+			Provider: "command",
+			Repo:     cmdCopy.DisplayName(),
+			Subpath:  skill.Subpath,
+			Command:  &cmdCopy,
+		}
+
+		rec, err := m.placeSkill(plan, installName, srcRec, now, req.Force, func(dst string) error {
+			return CopySkillDir(srcDir, dst)
+		})
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
+	}
+
+	if err := m.persistInstalledRecords(plan, records); err != nil {
+		return nil, err
+	}
+
+	return &InstallResult{
+		Spec:   spec,
 		Skills: records,
 	}, nil
 }
@@ -537,9 +677,17 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 		}
 	}
 
-	// Group non-builtin, non-pinned skills by (CloneURL, effectiveRef).
+	// Group non-builtin, non-pinned skills by (CloneURL, effectiveRef) for Git
+	// sources, or by Command.CanonicalKey() for command sources.
+	type commandUpdateGroup struct {
+		key        string
+		spec       source.CommandSpec
+		candidates []*updateCandidate
+	}
 	var groups []*updateGroup
 	groupByKey := make(map[updateGroupKey]*updateGroup)
+	var cmdGroups []*commandUpdateGroup
+	cmdGroupByKey := make(map[string]*commandUpdateGroup)
 
 	for _, cand := range candidates {
 		rec := cand.record
@@ -547,6 +695,24 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 
 		if rec.Source.Provider == "builtin" {
 			item.Status = StatusSkippedBuiltin
+			continue
+		}
+
+		if rec.Source.Provider == "command" {
+			if rec.Source.Command == nil {
+				return nil, fmt.Errorf("skill %q has command provider but missing command specification", rec.Name)
+			}
+			key := rec.Source.Command.CanonicalKey()
+			grp, ok := cmdGroupByKey[key]
+			if !ok {
+				grp = &commandUpdateGroup{
+					key:  key,
+					spec: rec.Source.Command.Normalized(),
+				}
+				cmdGroupByKey[key] = grp
+				cmdGroups = append(cmdGroups, grp)
+			}
+			grp.candidates = append(grp.candidates, cand)
 			continue
 		}
 
@@ -698,6 +864,87 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 		}
 	}
 
+	for _, group := range cmdGroups {
+		var runnable []*updateCandidate
+		for _, candidate := range group.candidates {
+			rec := candidate.record
+			item := &result.Items[candidate.itemIndex]
+			if !req.Force {
+				checkPath := primarySkillDiskPath(*rec, candidate.projectRoot)
+				if checkPath != "" && rec.ContentHash != "" {
+					if diskHash, hashErr := HashDir(checkPath); hashErr == nil && diskHash != rec.ContentHash {
+						item.Status = StatusDirty
+						continue
+					}
+				}
+			}
+			runnable = append(runnable, candidate)
+		}
+		if len(runnable) == 0 {
+			continue
+		}
+
+		session, err := source.RunCommand(ctx, group.spec, m.Verbose)
+		if err != nil {
+			return nil, fmt.Errorf("updating skills from command %q: %w", group.spec.DisplayName(), err)
+		}
+
+		now := time.Now().UTC()
+		for _, candidate := range runnable {
+			record := candidate.record
+			item := &result.Items[candidate.itemIndex]
+
+			srcDir, resolvedSubpath, err := resolveCommandSkillDir(ctx, session, record.Source.Subpath, record.Name)
+			if err != nil {
+				_ = session.Close()
+				return nil, fmt.Errorf("updating skill %q: %w", record.Name, err)
+			}
+
+			newHash, err := HashDir(srcDir)
+			if err != nil {
+				_ = session.Close()
+				return nil, fmt.Errorf("hashing updated skill %q: %w", record.Name, err)
+			}
+
+			if newHash == record.ContentHash && !req.Force {
+				item.Status = StatusUpToDate
+				item.NewHash = record.ContentHash
+				continue
+			}
+
+			if req.DryRun {
+				item.Status = StatusUpdateAvailable
+				item.NewHash = newHash
+				continue
+			}
+
+			appliedHash, err := m.applyUpdatedSkill(record, candidate.projectRoot, func(dst string) error {
+				return CopySkillDir(srcDir, dst)
+			}, req.Force)
+			if err != nil {
+				_ = session.Close()
+				return nil, fmt.Errorf("updating skill %q: %w", record.Name, err)
+			}
+
+			record.Source.Subpath = resolvedSubpath
+			record.ContentHash = appliedHash
+			record.UpdatedAt = now
+
+			item.Status = StatusUpdated
+			item.NewHash = appliedHash
+
+			if candidate.projectRoot != "" {
+				modifiedLocks[candidate.projectRoot] = true
+			} else {
+				globalModified = true
+			}
+		}
+
+		if err := session.Close(); err != nil {
+			return nil, err
+		}
+	}
+
 	if globalModified {
 		err := SaveGlobalState(m.Paths.StateFile, state)
 		if err != nil {
@@ -716,9 +963,10 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 
 // SyncRequest configures restoring project-scoped skills from anskills.lock.json.
 type SyncRequest struct {
-	ProjectRoot string
-	Frozen      bool
-	Force       bool
+	ProjectRoot   string
+	Frozen        bool
+	Force         bool
+	AllowCommands bool
 }
 
 // SyncItem reports the outcome for a single skill restored by Sync.
@@ -771,13 +1019,38 @@ func (m *Manager) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 		return syncResult, nil
 	}
 
+	type commandSyncGroup struct {
+		key     string
+		spec    source.CommandSpec
+		records []SkillRecord
+	}
+
 	var builtinRecords []SkillRecord
 	var gitGroups []*syncGroup
 	groupMap := make(map[syncGroupKey]*syncGroup)
+	var cmdGroups []*commandSyncGroup
+	cmdGroupMap := make(map[string]*commandSyncGroup)
 
 	for _, rec := range lock.Skills {
 		if rec.Source.Provider == "builtin" {
 			builtinRecords = append(builtinRecords, rec)
+			continue
+		}
+		if rec.Source.Provider == "command" {
+			if rec.Source.Command == nil {
+				return nil, fmt.Errorf("locked skill %q has command provider but missing command specification", rec.Name)
+			}
+			key := rec.Source.Command.CanonicalKey()
+			grp, loaded := cmdGroupMap[key]
+			if !loaded {
+				grp = &commandSyncGroup{
+					key:  key,
+					spec: rec.Source.Command.Normalized(),
+				}
+				cmdGroupMap[key] = grp
+				cmdGroups = append(cmdGroups, grp)
+			}
+			grp.records = append(grp.records, rec)
 			continue
 		}
 
@@ -800,6 +1073,19 @@ func (m *Manager) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 			gitGroups = append(gitGroups, grp)
 		}
 		grp.records = append(grp.records, rec)
+	}
+
+	if len(cmdGroups) > 0 && !req.AllowCommands {
+		var names []string
+		for _, grp := range cmdGroups {
+			for _, rec := range grp.records {
+				names = append(names, fmt.Sprintf("%s (%s)", rec.Name, grp.spec.DisplayName()))
+			}
+		}
+		return nil, fmt.Errorf(
+			"lockfile contains command-sourced skill(s) [%s]; re-run with --allow-commands to allow executing them",
+			strings.Join(names, ", "),
+		)
 	}
 
 	for _, record := range builtinRecords {
@@ -878,6 +1164,51 @@ func (m *Manager) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 
 		err = session.Close()
 		if err != nil {
+			return nil, err
+		}
+	}
+
+	for _, group := range cmdGroups {
+		session, err := source.RunCommand(ctx, group.spec, m.Verbose)
+		if err != nil {
+			return nil, fmt.Errorf("running command %q for sync: %w", group.spec.DisplayName(), err)
+		}
+
+		for _, rec := range group.records {
+			srcDir, _, err := resolveCommandSkillDir(ctx, session, rec.Source.Subpath, rec.Name)
+			if err != nil {
+				_ = session.Close()
+				return nil, fmt.Errorf("restoring command skill %q: %w", rec.Name, err)
+			}
+			if req.Frozen && rec.ContentHash != "" {
+				computed, hashErr := HashDir(srcDir)
+				if hashErr != nil {
+					_ = session.Close()
+					return nil, fmt.Errorf("hashing skill %q during frozen sync: %w", rec.Name, hashErr)
+				}
+				if computed != rec.ContentHash {
+					_ = session.Close()
+					return nil, fmt.Errorf("integrity mismatch for skill %q: expected %s, got %s", rec.Name, rec.ContentHash, computed)
+				}
+			}
+
+			actualHash, err := m.restoreLockedSkill(rec, absRoot, req.Frozen, req.Force, func(dst string) error {
+				return CopySkillDir(srcDir, dst)
+			})
+			if err != nil {
+				_ = session.Close()
+				return nil, err
+			}
+
+			syncResult.Items = append(syncResult.Items, SyncItem{
+				Name:        rec.Name,
+				Commit:      rec.Source.Commit,
+				ContentHash: actualHash,
+				Targets:     slices.Clone(rec.Targets),
+			})
+		}
+
+		if err := session.Close(); err != nil {
 			return nil, err
 		}
 	}
@@ -1824,8 +2155,32 @@ func sanitizeKeyPart(s string) string {
 		}
 	}
 	out := strings.Trim(b.String(), "-.")
+	if len(out) > 80 {
+		out = strings.TrimRight(out[:80], "-.")
+	}
 	if out == "" {
 		return "item"
 	}
 	return cmp.Or(out, "item")
+}
+
+func resolveCommandSkillDir(ctx context.Context, session *source.CommandSession, recordedSubpath, skillName string) (string, string, error) {
+	srcDir := repoSubpathDir(session.Dir(), recordedSubpath)
+	if info, err := os.Stat(filepath.Join(srcDir, "SKILL.md")); err == nil && !info.IsDir() {
+		return srcDir, recordedSubpath, nil
+	}
+
+	discovered, err := discover.Discover(ctx, session, discover.Options{IncludeAll: true})
+	if err != nil {
+		return "", "", err
+	}
+	for _, skill := range discovered {
+		if skill.Name == skillName {
+			return repoSubpathDir(session.Dir(), skill.Subpath), skill.Subpath, nil
+		}
+	}
+	if len(discovered) == 1 {
+		return repoSubpathDir(session.Dir(), discovered[0].Subpath), discovered[0].Subpath, nil
+	}
+	return "", "", fmt.Errorf("skill %q (subpath %q) not found in command output", skillName, recordedSubpath)
 }

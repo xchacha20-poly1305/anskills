@@ -315,3 +315,91 @@ func (s *CmdSuite) TestFlagValidationErrors() {
 	_, _, err = s.runCLI("sync", "--no-interactive")
 	s.Error(err)
 }
+
+func (s *CmdSuite) TestCommandSourceLifecycleAndValidation() {
+	_, _, _, _ = s.setupTestEnv()
+
+	// Validation errors.
+	_, _, err := s.runCLI("add", "--no-interactive", "owner/repo", "--cmd", "echo hi")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "cannot specify both")
+
+	_, _, err = s.runCLI("add", "--no-interactive", "--cmd", "echo hi", "--", "echo", "hi")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "mutually exclusive")
+
+	_, _, err = s.runCLI("add", "--no-interactive", "--stdout", "--cmd-mode", "home", "--cmd", "echo hi")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "conflicts")
+
+	_, _, err = s.runCLI("add", "--no-interactive", "--ref", "main", "--cmd", "echo hi")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "--provider and --ref")
+
+	_, _, err = s.runCLI("add", "--no-interactive", "--stdout", "owner/repo")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "only be used with --cmd")
+
+	// --list with --stdout and -- argv.
+	out, _, err := s.runCLI(
+		"add", "--no-interactive", "--stdout", "--list", "--json", "--",
+		"sh", "-c", `printf '%s\n' '---' 'name: cli-stdout-skill' 'description: hello' '---' '# Body'`,
+	)
+	s.Require().NoError(err)
+	var discOut discoverListOutput
+	s.Require().NoError(json.Unmarshal([]byte(out), &discOut))
+	s.Equal("command", discOut.Provider)
+	s.Require().Len(discOut.Skills, 1)
+	s.Equal("cli-stdout-skill", discOut.Skills[0].Name)
+
+	// Install globally via --stdout --cmd with --cmd-env.
+	out, _, err = s.runCLI(
+		"add", "--no-interactive", "-g", "-t", "agents", "--stdout",
+		"--cmd-env", "SKILL_TITLE=env-skill",
+		"--cmd", `printf '%s\n' '---' "name: $SKILL_TITLE" '---' '# Hello'`,
+	)
+	s.Require().NoError(err)
+	s.Contains(out, "env-skill")
+
+	// List displays cmd:... source.
+	listOut, _, err := s.runCLI("list", "--no-interactive", "--scope", "global")
+	s.Require().NoError(err)
+	s.Contains(listOut, "env-skill")
+	s.Contains(listOut, "cmd:")
+
+	// Project-scoped install via -- <argv...>, update, and sync security gate.
+	projectDir := filepath.Join(s.T().TempDir(), "proj")
+	s.Require().NoError(os.MkdirAll(projectDir, 0o755))
+	s.T().Chdir(projectDir)
+
+	versionFile := filepath.Join(s.T().TempDir(), "ver.txt")
+	s.Require().NoError(os.WriteFile(versionFile, []byte("v1"), 0o644))
+
+	_, _, err = s.runCLI(
+		"add", "--no-interactive", "-p", "-t", "agents", "--",
+		"sh", "-c", `mkdir -p "$1/my-tool" && printf '%s\n' '---' 'name: my-tool' '---' "$(cat "$2")" > "$1/my-tool/SKILL.md"`,
+		"_", "{dir}", versionFile,
+	)
+	s.Require().NoError(err)
+
+	// Update: up-to-date first.
+	updOut, _, err := s.runCLI("update", "--no-interactive", "-p")
+	s.Require().NoError(err)
+	s.Contains(updOut, "my-tool (project): up-to-date")
+
+	// Change upstream output -> update applies.
+	s.Require().NoError(os.WriteFile(versionFile, []byte("v2"), 0o644))
+	updOut, _, err = s.runCLI("update", "--no-interactive", "-p")
+	s.Require().NoError(err)
+	s.Contains(updOut, "my-tool (project): updated")
+
+	// Sync without --allow-commands fails.
+	_, _, err = s.runCLI("sync", "--no-interactive")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "--allow-commands")
+
+	// Sync with --allow-commands --frozen --force succeeds.
+	syncOut, _, err := s.runCLI("sync", "--no-interactive", "--allow-commands", "--frozen", "--force")
+	s.Require().NoError(err)
+	s.Contains(syncOut, "Synced 1 skill(s)")
+}

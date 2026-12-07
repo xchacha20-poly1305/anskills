@@ -31,13 +31,14 @@ const (
 
 // SourceRecord describes the upstream source of an installed skill.
 type SourceRecord struct {
-	Provider string         `json:"provider"`
-	Repo     string         `json:"repo"`
-	CloneURL string         `json:"clone_url"`
-	Subpath  string         `json:"subpath"`
-	Ref      string         `json:"ref,omitempty"`
-	RefKind  source.RefKind `json:"ref_kind,omitempty"`
-	Commit   string         `json:"commit"`
+	Provider string              `json:"provider"`
+	Repo     string              `json:"repo"`
+	CloneURL string              `json:"clone_url"`
+	Subpath  string              `json:"subpath"`
+	Ref      string              `json:"ref,omitempty"`
+	RefKind  source.RefKind      `json:"ref_kind,omitempty"`
+	Commit   string              `json:"commit"`
+	Command  *source.CommandSpec `json:"command,omitempty"`
 }
 
 // TargetRecord describes a single installed target location for a skill.

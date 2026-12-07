@@ -18,6 +18,11 @@ import (
 type addOptions struct {
 	provider   string
 	ref        string
+	cmdShell   string
+	cmdMode    string
+	stdout     bool
+	cmdEnv     []string
+	cmdTimeout string
 	skills     []string
 	plugins    []string
 	subpaths   []string
@@ -55,9 +60,42 @@ func newAddCmd(app *appContext) *cobra.Command {
 	options := &addOptions{}
 
 	command := &cobra.Command{
-		Use:   "add [source]",
-		Short: "Discover and install skills from a Git repository or local path",
-		Args:  cobra.MaximumNArgs(1),
+		Use:   "add [source] [-- command args...]",
+		Short: "Discover and install skills from a Git repository, local path, or CLI command",
+		Example: strings.TrimSpace(`
+  # From a Git repository or local path
+  anskills add owner/repo
+  anskills add ./local-skills --skill my-skill
+
+  # From CLI tools that accept a target directory ({dir} placeholder)
+  anskills add -- gh skill install owner/repo my-skill --dir {dir} --force
+  anskills add -- uvx hf skills add --dest {dir} --force
+  anskills add -- android skills add android-cli --project={dir}
+
+  # From CLI tools that install into current working directory (cwd)
+  anskills add -- nlm skill install agents --level project
+
+  # From CLI tools that print SKILL.md to stdout
+  anskills add --stdout -- nlm skill show
+  anskills add --stdout -- uvx hf skills preview
+
+  # Using a shell command string (supports pipes, env vars, {dir})
+  anskills add --cmd 'nlm skill package --output {dir}'
+  anskills add --cmd-mode home --cmd 'my-cli skills install'
+`),
+		Args: func(cmd *cobra.Command, args []string) error {
+			dashIdx := cmd.ArgsLenAtDash()
+			if dashIdx >= 0 {
+				if dashIdx > 1 {
+					return fmt.Errorf("accepts at most 1 positional source before '--', received %d", dashIdx)
+				}
+				return nil
+			}
+			if len(args) > 1 {
+				return fmt.Errorf("accepts at most 1 arg(s), received %d", len(args))
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runAdd(cmd, app, args, options)
 		},
@@ -66,6 +104,11 @@ func newAddCmd(app *appContext) *cobra.Command {
 	f := command.Flags()
 	f.StringVar(&options.provider, "provider", "", "override git hosting provider")
 	f.StringVar(&options.ref, "ref", "", "branch, tag, or commit ref")
+	f.StringVar(&options.cmdShell, "cmd", "", "shell command that generates or installs skills (supports {dir} placeholder)")
+	f.StringVar(&options.cmdMode, "cmd-mode", "", "command output capture mode (dir, stdout, home)")
+	f.BoolVar(&options.stdout, "stdout", false, "capture command stdout as SKILL.md (shorthand for --cmd-mode stdout)")
+	f.StringArrayVar(&options.cmdEnv, "cmd-env", nil, "extra KEY=VALUE environment variable for command source (repeatable)")
+	f.StringVar(&options.cmdTimeout, "cmd-timeout", "", "execution timeout for command source (e.g. 2m, 30s)")
 	f.StringSliceVar(&options.skills, "skill", nil, "skill name to install (repeatable)")
 	f.StringSliceVar(&options.plugins, "plugin", nil, "plugin group to install (repeatable)")
 	f.StringSliceVar(&options.subpaths, "subpath", nil, "skill subpath to install (repeatable)")
@@ -88,25 +131,89 @@ func runAdd(cmd *cobra.Command, app *appContext, args []string, opts *addOptions
 	ctx := cmd.Context()
 	interactive := app.isInteractive(cmd)
 
+	dashIdx := cmd.ArgsLenAtDash()
+	var positionalArgs, dashArgv []string
+	if dashIdx >= 0 {
+		positionalArgs = args[:dashIdx]
+		dashArgv = args[dashIdx:]
+	} else {
+		positionalArgs = args
+	}
+
 	rawSource := ""
-	if len(args) > 0 {
-		rawSource = args[0]
-	} else if interactive {
+	if len(positionalArgs) > 0 {
+		rawSource = positionalArgs[0]
+	}
+
+	hasCmdFlag := strings.TrimSpace(opts.cmdShell) != ""
+	hasDashArgv := len(dashArgv) > 0
+	if hasCmdFlag && hasDashArgv {
+		return errors.New("--cmd and '-- <command>' are mutually exclusive")
+	}
+	if rawSource != "" && (hasCmdFlag || hasDashArgv) {
+		return errors.New("cannot specify both a source argument and a command source (--cmd or '-- <command>')")
+	}
+
+	isCommand := hasCmdFlag || hasDashArgv
+	if rawSource == "" && !isCommand {
+		if interactive {
+			kind, err := tui.SelectSourceKind()
+			if err != nil {
+				return err
+			}
+			if kind == tui.SourceKindCommand {
+				prompted, err := tui.PromptCommandSource()
+				if err != nil {
+					return err
+				}
+				opts.cmdShell = prompted.Shell
+				opts.cmdMode = string(prompted.Mode)
+				isCommand = true
+			} else {
+				rawSource, err = tui.PromptSource(app.config.DefaultProvider)
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			return errors.New("missing required source argument (or use --cmd / '-- <command>')")
+		}
+	}
+
+	hasCommandOnlyFlags := strings.TrimSpace(opts.cmdMode) != "" || opts.stdout || len(opts.cmdEnv) > 0 || strings.TrimSpace(opts.cmdTimeout) != ""
+	if !isCommand && hasCommandOnlyFlags {
+		return errors.New("--cmd-mode, --stdout, --cmd-env, and --cmd-timeout can only be used with --cmd or '-- <command>'")
+	}
+	if isCommand && (strings.TrimSpace(opts.provider) != "" || strings.TrimSpace(opts.ref) != "") {
+		return errors.New("--provider and --ref cannot be used with a command source")
+	}
+
+	var (
+		cmdSpec      source.CommandSpec
+		parseOptions source.ParseOptions
+	)
+	if isCommand {
 		var err error
-		rawSource, err = tui.PromptSource(app.config.DefaultProvider)
+		cmdSpec, err = buildCommandSpec(opts, dashArgv)
 		if err != nil {
 			return err
 		}
+		rawSource = cmdSpec.DisplayName()
 	} else {
-		return errors.New("missing required source argument")
+		parseOptions = source.ParseOptions{
+			DefaultProvider:  app.config.DefaultProvider,
+			ExplicitProvider: opts.provider,
+			Protocol:         app.config.GitProtocol,
+			Ref:              opts.ref,
+			Providers:        app.manager.ProvidersMap(),
+		}
 	}
 
-	parseOptions := source.ParseOptions{
-		DefaultProvider:  app.config.DefaultProvider,
-		ExplicitProvider: opts.provider,
-		Protocol:         app.config.GitProtocol,
-		Ref:              opts.ref,
-		Providers:        app.manager.ProvidersMap(),
+	discoverSource := func(discOpts discover.Options) (*store.DiscoverResult, error) {
+		if isCommand {
+			return app.manager.DiscoverCommand(ctx, cmdSpec, discOpts)
+		}
+		return app.manager.Discover(ctx, rawSource, parseOptions, discOpts)
 	}
 
 	if opts.listOnly {
@@ -114,7 +221,7 @@ func runAdd(cmd *cobra.Command, app *appContext, args []string, opts *addOptions
 		if len(opts.subpaths) == 1 {
 			discoverOpts.Subpath = opts.subpaths[0]
 		}
-		discoverResult, err := app.manager.Discover(ctx, rawSource, parseOptions, discoverOpts)
+		discoverResult, err := discoverSource(discoverOpts)
 		if err != nil {
 			return err
 		}
@@ -132,7 +239,7 @@ func runAdd(cmd *cobra.Command, app *appContext, args []string, opts *addOptions
 		return printDiscoveredSkills(cmd, app.jsonOut, rawSource, discoverResult, skills)
 	}
 
-	// Validate scope and mode flags before performing remote Git work.
+	// Validate scope, mode, and source spec before performing remote Git or CLI work.
 	_, err := resolveScopeFlags(opts.scope, opts.global, opts.project)
 	if err != nil {
 		return err
@@ -140,9 +247,11 @@ func runAdd(cmd *cobra.Command, app *appContext, args []string, opts *addOptions
 	if opts.link && opts.copy {
 		return errors.New("--link and --copy are mutually exclusive")
 	}
-	_, err = source.Parse(rawSource, parseOptions)
-	if err != nil {
-		return err
+	if !isCommand {
+		_, err = source.Parse(rawSource, parseOptions)
+		if err != nil {
+			return err
+		}
 	}
 
 	skillsFilter := slices.Clone(opts.skills)
@@ -151,7 +260,7 @@ func runAdd(cmd *cobra.Command, app *appContext, args []string, opts *addOptions
 
 	hasExplicitFilter := len(skillsFilter) > 0 || len(pluginsFilter) > 0 || len(subpathsFilter) > 0
 	if !hasExplicitFilter {
-		discoverResult, err := app.manager.Discover(ctx, rawSource, parseOptions, discover.Options{
+		discoverResult, err := discoverSource(discover.Options{
 			IncludeAll: opts.includeAll,
 		})
 		if err != nil {
@@ -199,27 +308,79 @@ func runAdd(cmd *cobra.Command, app *appContext, args []string, opts *addOptions
 		return err
 	}
 
-	installResult, err := app.manager.Install(ctx, store.InstallRequest{
-		RawSource:   rawSource,
-		Provider:    opts.provider,
-		Ref:         opts.ref,
-		Skills:      skillsFilter,
-		Plugins:     pluginsFilter,
-		Subpaths:    subpathsFilter,
-		IncludeAll:  opts.includeAll,
-		RenameAs:    opts.renameAs,
-		Scope:       destination.scope,
-		ProjectRoot: destination.projectRoot,
-		Targets:     destination.targets,
-		CustomPaths: destination.customPaths,
-		Mode:        destination.mode,
-		Force:       opts.force,
-	})
+	var installResult *store.InstallResult
+	if isCommand {
+		installResult, err = app.manager.InstallCommand(ctx, store.CommandInstallRequest{
+			Command:     cmdSpec,
+			Skills:      skillsFilter,
+			Plugins:     pluginsFilter,
+			Subpaths:    subpathsFilter,
+			IncludeAll:  opts.includeAll,
+			RenameAs:    opts.renameAs,
+			Scope:       destination.scope,
+			ProjectRoot: destination.projectRoot,
+			Targets:     destination.targets,
+			CustomPaths: destination.customPaths,
+			Mode:        destination.mode,
+			Force:       opts.force,
+		})
+	} else {
+		installResult, err = app.manager.Install(ctx, store.InstallRequest{
+			RawSource:   rawSource,
+			Provider:    opts.provider,
+			Ref:         opts.ref,
+			Skills:      skillsFilter,
+			Plugins:     pluginsFilter,
+			Subpaths:    subpathsFilter,
+			IncludeAll:  opts.includeAll,
+			RenameAs:    opts.renameAs,
+			Scope:       destination.scope,
+			ProjectRoot: destination.projectRoot,
+			Targets:     destination.targets,
+			CustomPaths: destination.customPaths,
+			Mode:        destination.mode,
+			Force:       opts.force,
+		})
+	}
 	if err != nil {
 		return err
 	}
 
 	return printInstallResult(cmd, app.jsonOut, installResult)
+}
+
+func buildCommandSpec(opts *addOptions, dashArgv []string) (source.CommandSpec, error) {
+	mode := source.CommandMode(strings.TrimSpace(opts.cmdMode))
+	if opts.stdout {
+		if mode != "" && mode != source.CommandModeStdout {
+			return source.CommandSpec{}, fmt.Errorf("--stdout conflicts with --cmd-mode %q", mode)
+		}
+		mode = source.CommandModeStdout
+	}
+
+	var envMap map[string]string
+	if len(opts.cmdEnv) > 0 {
+		envMap = make(map[string]string, len(opts.cmdEnv))
+		for _, pair := range opts.cmdEnv {
+			k, v, ok := strings.Cut(pair, "=")
+			if !ok || strings.TrimSpace(k) == "" {
+				return source.CommandSpec{}, fmt.Errorf("invalid --cmd-env %q (expected KEY=VALUE)", pair)
+			}
+			envMap[k] = v
+		}
+	}
+
+	spec := source.CommandSpec{
+		Shell:   strings.TrimSpace(opts.cmdShell),
+		Argv:    slices.Clone(dashArgv),
+		Mode:    mode,
+		Env:     envMap,
+		Timeout: strings.TrimSpace(opts.cmdTimeout),
+	}
+	if err := spec.Validate(); err != nil {
+		return source.CommandSpec{}, err
+	}
+	return spec.Normalized(), nil
 }
 
 func resolveInstallDestination(

@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/xchacha20-poly1305/anskills/config"
 	"github.com/xchacha20-poly1305/anskills/store"
+	"github.com/xchacha20-poly1305/anskills/tui"
 )
 
 type listOptions struct {
@@ -88,6 +89,13 @@ func runList(cmd *cobra.Command, app *appContext, opts *listOptions) error {
 }
 
 func formatSourceSummary(src store.SourceRecord) string {
+	if src.Provider == "command" {
+		cmdLabel := src.Repo
+		if cmdLabel == "" && src.Command != nil {
+			cmdLabel = src.Command.DisplayName()
+		}
+		return "cmd:" + tui.Truncate(strings.Join(strings.Fields(cmdLabel), " "), 40)
+	}
 	label := src.Repo
 	if src.Provider != "" && src.Provider != "local" {
 		label = src.Provider + ":" + label
