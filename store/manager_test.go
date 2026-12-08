@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -435,6 +436,181 @@ func (s *ManagerSuite) TestInstallBuiltinFromMapFS() {
 	s.Require().Len(statuses, 1)
 	s.False(statuses[0].Dirty)
 	s.False(statuses[0].Missing)
+}
+
+func (s *ManagerSuite) TestHashFSMatchesHashDir() {
+	memFS := fstest.MapFS{
+		"SKILL.md": &fstest.MapFile{
+			Data: []byte("---\r\nname: alpha\r\n---\r\nline1\r\nline2\r\n"),
+			Mode: 0o644,
+		},
+		"scripts/run.sh": &fstest.MapFile{
+			Data: []byte("#!/bin/sh\necho hi\n"),
+			Mode: 0o755,
+		},
+		"data.bin": &fstest.MapFile{
+			Data: []byte{'A', 0x00, '\r', '\n', 'B'},
+			Mode: 0o644,
+		},
+		".DS_Store": &fstest.MapFile{
+			Data: []byte("ignored"),
+			Mode: 0o644,
+		},
+		"__pycache__/cache.pyc": &fstest.MapFile{
+			Data: []byte("ignored"),
+			Mode: 0o644,
+		},
+	}
+
+	fsHash, err := HashFS(memFS)
+	s.Require().NoError(err)
+
+	dst := filepath.Join(s.T().TempDir(), "alpha")
+	s.Require().NoError(CopyFromFS(memFS, dst))
+
+	dirHash, err := HashDir(dst)
+	s.Require().NoError(err)
+	s.Equal(dirHash, fsHash)
+}
+
+func (s *ManagerSuite) TestUpdateBuiltinSkills() {
+	mgr, _, _ := s.newTestManager()
+	ctx := context.Background()
+
+	embedded := map[string]fstest.MapFS{
+		"guide": {
+			"SKILL.md": &fstest.MapFile{
+				Data: []byte("---\nname: guide\n---\nv1\n"),
+				Mode: 0o644,
+			},
+		},
+	}
+	mgr.builtinFS = func(name string) (fs.FS, error) {
+		sub, ok := embedded[name]
+		if !ok {
+			return nil, fs.ErrNotExist
+		}
+		return sub, nil
+	}
+
+	// Install globally (link mode) and in a project (copy mode), plus a removed builtin.
+	resGlobal, err := mgr.InstallBuiltin(ctx, BuiltinInstallRequest{
+		Name:    "guide",
+		FS:      embedded["guide"],
+		Scope:   config.ScopeGlobal,
+		Targets: []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(resGlobal.Skills, 1)
+
+	projectDir := s.T().TempDir()
+	resProj, err := mgr.InstallBuiltin(ctx, BuiltinInstallRequest{
+		Name:        "guide",
+		FS:          embedded["guide"],
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectDir,
+		Targets:     []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(resProj.Skills, 1)
+
+	_, err = mgr.InstallBuiltin(ctx, BuiltinInstallRequest{
+		Name:    "legacy-removed",
+		FS:      fstest.MapFS{"SKILL.md": &fstest.MapFile{Data: []byte("---\nname: legacy-removed\n---\n"), Mode: 0o644}},
+		Scope:   config.ScopeGlobal,
+		Targets: []string{"agents"},
+	})
+	s.Require().NoError(err)
+
+	// Unchanged builtin reports up_to_date; missing builtin reports skipped_builtin.
+	updSame, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal})
+	s.Require().NoError(err)
+	statusByName := map[string]UpdateStatus{}
+	for _, it := range updSame.Items {
+		statusByName[it.Name] = it.Status
+	}
+	s.Equal(StatusUpToDate, statusByName["guide"])
+	s.Equal(StatusSkippedBuiltin, statusByName["legacy-removed"])
+
+	// Simulate an upgraded binary with v2 of "guide".
+	embedded["guide"] = fstest.MapFS{
+		"SKILL.md": &fstest.MapFile{
+			Data: []byte("---\nname: guide\n---\nv2\n"),
+			Mode: 0o644,
+		},
+	}
+	v2Hash, err := HashFS(embedded["guide"])
+	s.Require().NoError(err)
+
+	// DryRun reports update_available without mutating disk.
+	updDry, err := mgr.Update(ctx, UpdateRequest{
+		Names:  []string{"guide"},
+		Scope:  config.ScopeGlobal,
+		DryRun: true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updDry.Items, 1)
+	s.Equal(StatusUpdateAvailable, updDry.Items[0].Status)
+	s.Equal(v2Hash, updDry.Items[0].NewHash)
+
+	globalContent, err := os.ReadFile(filepath.Join(resGlobal.Skills[0].StorePath, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(globalContent), "v1")
+
+	// Local edit on global skill triggers dirty skip unless Force=true.
+	s.writeTestFile(filepath.Join(resGlobal.Skills[0].StorePath, "SKILL.md"), "---\nname: guide\n---\nlocal edit\n", 0o644)
+	updDirty, err := mgr.Update(ctx, UpdateRequest{
+		Names: []string{"guide"},
+		Scope: config.ScopeGlobal,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updDirty.Items, 1)
+	s.Equal(StatusDirty, updDirty.Items[0].Status)
+
+	// Force overwrites dirty global skill and persists updated hash.
+	updForce, err := mgr.Update(ctx, UpdateRequest{
+		Names: []string{"guide"},
+		Scope: config.ScopeGlobal,
+		Force: true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updForce.Items, 1)
+	s.Equal(StatusUpdated, updForce.Items[0].Status)
+	s.Equal(v2Hash, updForce.Items[0].NewHash)
+
+	globalContent, err = os.ReadFile(filepath.Join(resGlobal.Skills[0].StorePath, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(globalContent), "v2")
+
+	state, err := LoadGlobalState(mgr.Paths.StateFile)
+	s.Require().NoError(err)
+	var globalRec *SkillRecord
+	for i := range state.Skills {
+		if state.Skills[i].Name == "guide" {
+			globalRec = &state.Skills[i]
+		}
+	}
+	s.Require().NotNil(globalRec)
+	s.Equal(v2Hash, globalRec.ContentHash)
+
+	// Clean project-scoped builtin skill updates without Force and updates lockfile.
+	updProj, err := mgr.Update(ctx, UpdateRequest{
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectDir,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updProj.Items, 1)
+	s.Equal(StatusUpdated, updProj.Items[0].Status)
+	s.Equal(v2Hash, updProj.Items[0].NewHash)
+
+	projContent, err := os.ReadFile(filepath.Join(projectDir, ".agents", "skills", "guide", "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(projContent), "v2")
+
+	lock, err := LoadProjectLock(projectDir)
+	s.Require().NoError(err)
+	s.Require().Len(lock.Skills, 1)
+	s.Equal(v2Hash, lock.Skills[0].ContentHash)
 }
 
 func (s *ManagerSuite) TestDiscoverAndAllProjectsAndCommitPinUpdate() {

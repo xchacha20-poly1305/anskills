@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"hash"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -75,18 +78,74 @@ func HashDir(root string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("reading %s for hashing: %w", entry.relPath, err)
 		}
-		if bytes.IndexByte(data, 0) < 0 {
-			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-		}
-
-		_, _ = hasher.Write([]byte(entry.relPath))
-		_, _ = hasher.Write([]byte{0})
-		_, _ = hasher.Write([]byte(strconv.Itoa(len(data))))
-		_, _ = hasher.Write([]byte{0})
-		_, _ = hasher.Write(data)
+		writeHashEntry(hasher, entry.relPath, data)
 	}
 
 	return "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// HashFS computes the same deterministic SHA-256 content hash as HashDir for
+// an in-memory or embedded fs.FS. Excluded files/directories and non-regular
+// entries are skipped, and non-binary files normalize CRLF line endings to LF.
+func HashFS(srcFS fs.FS) (string, error) {
+	if srcFS == nil {
+		return "", errors.New("source filesystem must not be nil")
+	}
+
+	var relPaths []string
+	err := fs.WalkDir(srcFS, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == "." {
+			return nil
+		}
+		if IsExcluded(d.Name()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("inspecting %s for hashing: %w", p, err)
+		}
+		if info.Mode().IsRegular() {
+			relPaths = append(relPaths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("walking skill filesystem for hashing: %w", err)
+	}
+
+	slices.Sort(relPaths)
+
+	hasher := sha256.New()
+	for _, relPath := range relPaths {
+		data, err := fs.ReadFile(srcFS, relPath)
+		if err != nil {
+			return "", fmt.Errorf("reading %s for hashing: %w", relPath, err)
+		}
+		writeHashEntry(hasher, relPath, data)
+	}
+
+	return "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func writeHashEntry(hasher hash.Hash, relPath string, data []byte) {
+	if bytes.IndexByte(data, 0) < 0 {
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	}
+
+	_, _ = hasher.Write([]byte(relPath))
+	_, _ = hasher.Write([]byte{0})
+	_, _ = hasher.Write([]byte(strconv.Itoa(len(data))))
+	_, _ = hasher.Write([]byte{0})
+	_, _ = hasher.Write(data)
 }
 
 func collectHashEntries(realRoot, currentDir, relPrefix string, ancestors map[string]bool, entries *[]hashEntry) error {

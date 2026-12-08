@@ -29,6 +29,16 @@ type Manager struct {
 	Config  *config.Config
 	Paths   config.Paths
 	Verbose io.Writer
+
+	// builtinFS overrides builtins.FS in tests.
+	builtinFS func(name string) (fs.FS, error)
+}
+
+func (m *Manager) openBuiltinFS(name string) (fs.FS, error) {
+	if m != nil && m.builtinFS != nil {
+		return m.builtinFS(name)
+	}
+	return builtins.FS(name)
 }
 
 // NewManager constructs a Manager using cfg (defaulting to config.Default if nil),
@@ -684,6 +694,7 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 		spec       source.CommandSpec
 		candidates []*updateCandidate
 	}
+	var builtinCandidates []*updateCandidate
 	var groups []*updateGroup
 	groupByKey := make(map[updateGroupKey]*updateGroup)
 	var cmdGroups []*commandUpdateGroup
@@ -694,7 +705,7 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 		item := &result.Items[cand.itemIndex]
 
 		if rec.Source.Provider == "builtin" {
-			item.Status = StatusSkippedBuiltin
+			builtinCandidates = append(builtinCandidates, cand)
 			continue
 		}
 
@@ -741,6 +752,70 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 
 	globalModified := false
 	modifiedLocks := make(map[string]bool)
+
+	if len(builtinCandidates) > 0 {
+		now := time.Now().UTC()
+		for _, candidate := range builtinCandidates {
+			record := candidate.record
+			item := &result.Items[candidate.itemIndex]
+
+			builtinName := cmp.Or(record.Source.Subpath, record.Name)
+			subFS, err := m.openBuiltinFS(builtinName)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					item.Status = StatusSkippedBuiltin
+					continue
+				}
+				return nil, fmt.Errorf("loading builtin skill %q for update: %w", builtinName, err)
+			}
+
+			newHash, err := HashFS(subFS)
+			if err != nil {
+				return nil, fmt.Errorf("hashing builtin skill %q: %w", record.Name, err)
+			}
+
+			if newHash == record.ContentHash && !req.Force {
+				item.Status = StatusUpToDate
+				item.NewHash = record.ContentHash
+				continue
+			}
+
+			if !req.Force {
+				checkPath := primarySkillDiskPath(*record, candidate.projectRoot)
+				if checkPath != "" && record.ContentHash != "" {
+					if diskHash, hashErr := HashDir(checkPath); hashErr == nil && diskHash != record.ContentHash {
+						item.Status = StatusDirty
+						continue
+					}
+				}
+			}
+
+			if req.DryRun {
+				item.Status = StatusUpdateAvailable
+				item.NewHash = newHash
+				continue
+			}
+
+			appliedHash, err := m.applyUpdatedSkill(record, candidate.projectRoot, func(dst string) error {
+				return CopyFromFS(subFS, dst)
+			}, req.Force)
+			if err != nil {
+				return nil, fmt.Errorf("updating builtin skill %q: %w", record.Name, err)
+			}
+
+			record.ContentHash = appliedHash
+			record.UpdatedAt = now
+
+			item.Status = StatusUpdated
+			item.NewHash = appliedHash
+
+			if candidate.projectRoot != "" {
+				modifiedLocks[candidate.projectRoot] = true
+			} else {
+				globalModified = true
+			}
+		}
+	}
 
 	for _, group := range groups {
 		remoteCommit, resolvedKind, resolvedRef, err := source.ResolveRemoteRef(ctx, group.key.cloneURL, group.key.ref)
@@ -1089,9 +1164,10 @@ func (m *Manager) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 	}
 
 	for _, record := range builtinRecords {
-		subFS, err := builtins.FS(record.Source.Subpath)
+		builtinName := cmp.Or(record.Source.Subpath, record.Name)
+		subFS, err := m.openBuiltinFS(builtinName)
 		if err != nil {
-			return nil, fmt.Errorf("loading builtin skill %q for sync: %w", record.Source.Subpath, err)
+			return nil, fmt.Errorf("loading builtin skill %q for sync: %w", builtinName, err)
 		}
 		actualHash, err := m.restoreLockedSkill(record, absRoot, req.Frozen, req.Force, func(dst string) error {
 			return CopyFromFS(subFS, dst)

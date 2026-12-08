@@ -166,6 +166,15 @@ func (s *CmdSuite) TestBuiltinCommands() {
 	s.Require().NoError(json.Unmarshal([]byte(instOut), &instRes), "output:\n%s", instOut)
 	s.GreaterOrEqual(len(instRes.Skills), 2)
 	s.FileExists(filepath.Join(homeDir, ".agents", "skills", "anskills-guide", "SKILL.md"))
+
+	// update -g --json checks embedded builtin skills instead of skipping them
+	updOut := s.mustRunCLI("update", "-g", "--json")
+	var updRes store.UpdateResult
+	s.Require().NoError(json.Unmarshal([]byte(updOut), &updRes), "output:\n%s", updOut)
+	s.GreaterOrEqual(len(updRes.Items), 2)
+	for _, item := range updRes.Items {
+		s.Equal(store.StatusUpToDate, item.Status, "expected builtin skill %s to be up_to_date", item.Name)
+	}
 }
 
 func (s *CmdSuite) TestAddListUpdateRemoveLifecycle() {
