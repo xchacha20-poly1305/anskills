@@ -287,6 +287,13 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	now := time.Now().UTC()
 	records := make([]SkillRecord, 0, len(selected))
 
+	recordedCloneURL := spec.CloneURL
+	if spec.IsLocal && !strings.HasPrefix(recordedCloneURL, "file://") && !filepath.IsAbs(recordedCloneURL) {
+		if absCloneURL, absErr := filepath.Abs(recordedCloneURL); absErr == nil {
+			recordedCloneURL = absCloneURL
+		}
+	}
+
 	for i, skill := range selected {
 		installName := installNames[i]
 		srcDir := repoSubpathDir(session.Dir(), skill.Subpath)
@@ -294,7 +301,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		srcRec := SourceRecord{
 			Provider: spec.Provider,
 			Repo:     spec.Repo,
-			CloneURL: spec.CloneURL,
+			CloneURL: recordedCloneURL,
 			Subpath:  skill.Subpath,
 			Ref:      resolvedRef,
 			RefKind:  resolvedRefKind,
@@ -694,7 +701,12 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 		spec       source.CommandSpec
 		candidates []*updateCandidate
 	}
+	type localDirUpdateCandidate struct {
+		candidate *updateCandidate
+		localDir  string
+	}
 	var builtinCandidates []*updateCandidate
+	var localDirCandidates []localDirUpdateCandidate
 	var groups []*updateGroup
 	groupByKey := make(map[updateGroupKey]*updateGroup)
 	var cmdGroups []*commandUpdateGroup
@@ -725,6 +737,19 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 			}
 			grp.candidates = append(grp.candidates, cand)
 			continue
+		}
+
+		if rec.Source.Provider == "local" {
+			if localDir, ok := source.ResolveLocalDir(rec.Source.CloneURL); ok {
+				localDirCandidates = append(localDirCandidates, localDirUpdateCandidate{
+					candidate: cand,
+					localDir:  localDir,
+				})
+				continue
+			}
+			if rec.Source.Commit == "" && rec.Source.Ref == "" {
+				return nil, fmt.Errorf("local directory %s for skill %q does not exist", rec.Source.CloneURL, rec.Name)
+			}
 		}
 
 		if req.RefOverride == "" && (rec.Source.RefKind == source.RefTag || rec.Source.RefKind == source.RefCommit) && !req.Force {
@@ -801,6 +826,66 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*UpdateResult,
 			}, req.Force)
 			if err != nil {
 				return nil, fmt.Errorf("updating builtin skill %q: %w", record.Name, err)
+			}
+
+			record.ContentHash = appliedHash
+			record.UpdatedAt = now
+
+			item.Status = StatusUpdated
+			item.NewHash = appliedHash
+
+			if candidate.projectRoot != "" {
+				modifiedLocks[candidate.projectRoot] = true
+			} else {
+				globalModified = true
+			}
+		}
+	}
+
+	if len(localDirCandidates) > 0 {
+		now := time.Now().UTC()
+		for _, entry := range localDirCandidates {
+			candidate := entry.candidate
+			record := candidate.record
+			item := &result.Items[candidate.itemIndex]
+
+			if req.RefOverride != "" {
+				return nil, fmt.Errorf("cannot override ref for local directory skill %q (not a git repository)", record.Name)
+			}
+
+			srcDir := repoSubpathDir(entry.localDir, record.Source.Subpath)
+			newHash, err := HashDir(srcDir)
+			if err != nil {
+				return nil, fmt.Errorf("hashing local skill %q at %s: %w", record.Name, srcDir, err)
+			}
+
+			if newHash == record.ContentHash && !req.Force {
+				item.Status = StatusUpToDate
+				item.NewHash = record.ContentHash
+				continue
+			}
+
+			if !req.Force {
+				checkPath := primarySkillDiskPath(*record, candidate.projectRoot)
+				if checkPath != "" && record.ContentHash != "" {
+					if diskHash, hashErr := HashDir(checkPath); hashErr == nil && diskHash != record.ContentHash {
+						item.Status = StatusDirty
+						continue
+					}
+				}
+			}
+
+			if req.DryRun {
+				item.Status = StatusUpdateAvailable
+				item.NewHash = newHash
+				continue
+			}
+
+			appliedHash, err := m.applyUpdatedSkill(record, candidate.projectRoot, func(dst string) error {
+				return CopySkillDir(srcDir, dst)
+			}, req.Force)
+			if err != nil {
+				return nil, fmt.Errorf("updating local skill %q: %w", record.Name, err)
 			}
 
 			record.ContentHash = appliedHash

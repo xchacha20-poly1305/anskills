@@ -358,3 +358,80 @@ func (s *GitSuite) TestOpenRepoRefs() {
 		s.Error(err)
 	})
 }
+
+func (s *GitSuite) TestOpenRepoLocalNonGitDir() {
+	ctx := s.T().Context()
+	localDir := filepath.Join(s.T().TempDir(), "plain-skills")
+	s.writeFixtureFile(localDir, "SKILL.md", "---\nname: root-skill\n---\nRoot v1\n")
+	s.writeFixtureFile(localDir, "skills/sub/SKILL.md", "---\nname: sub-skill\n---\nSub v1\n")
+
+	s.Run("plain directory path", func() {
+		spec, err := Parse(localDir, ParseOptions{})
+		s.Require().NoError(err)
+
+		sess, err := OpenRepo(ctx, spec, nil)
+		s.Require().NoError(err)
+		s.True(sess.IsLocalDir())
+		s.Equal(localDir, sess.Dir())
+		s.Empty(sess.HeadCommit())
+		ref, kind := sess.ResolvedRef()
+		s.Empty(ref)
+		s.Equal(RefDefault, kind)
+
+		tree, err := sess.ListTree(ctx)
+		s.Require().NoError(err)
+		s.Equal([]string{"SKILL.md", "skills/sub/SKILL.md"}, tree)
+
+		files, err := sess.ReadFiles(ctx, []string{"SKILL.md", "skills/sub/SKILL.md", "missing.txt"})
+		s.Require().NoError(err)
+		s.Contains(string(files["SKILL.md"]), "Root v1")
+		s.Contains(string(files["skills/sub/SKILL.md"]), "Sub v1")
+		s.NotContains(files, "missing.txt")
+
+		s.NoError(sess.CheckoutSubdirs(ctx, []string{".", "skills/sub"}))
+		s.Error(sess.CheckoutSubdirs(ctx, []string{"../escape"}))
+
+		// Close must NOT delete the user's directory.
+		s.NoError(sess.Close())
+		s.NoError(sess.Close())
+		s.assertFileContent(filepath.Join(localDir, "SKILL.md"), "---\nname: root-skill\n---\nRoot v1\n")
+	})
+
+	s.Run("file URL", func() {
+		spec, err := Parse("file://"+localDir, ParseOptions{})
+		s.Require().NoError(err)
+		sess, err := OpenRepo(ctx, spec, nil)
+		s.Require().NoError(err)
+		defer sess.Close()
+		s.True(sess.IsLocalDir())
+		s.Equal(localDir, sess.Dir())
+	})
+
+	s.Run("ref on non-git local dir returns error", func() {
+		spec, err := Parse(localDir, ParseOptions{Ref: "main"})
+		s.Require().NoError(err)
+		_, err = OpenRepo(ctx, spec, nil)
+		s.Require().Error(err)
+		s.Contains(err.Error(), "not a git repository")
+	})
+
+	s.Run("ResolveLocalDir distinguishes git repos and nested subdirs", func() {
+		fix := s.setupGitFixture(false)
+		_, ok := ResolveLocalDir(fix.bareDir)
+		s.False(ok, "bare git repo must not be treated as non-git dir")
+		_, ok = ResolveLocalDir("https://github.com/owner/repo.git")
+		s.False(ok, "remote URL must not be treated as local dir")
+
+		// A plain subdirectory inside a git repo is not itself a git repo root.
+		workDir := filepath.Join(s.T().TempDir(), "repo")
+		s.runGitTest("", "init", workDir)
+		subDir := filepath.Join(workDir, "nested-skill")
+		s.writeFixtureFile(subDir, "SKILL.md", "# Nested\n")
+
+		_, ok = ResolveLocalDir(workDir)
+		s.False(ok, "git working tree root must not be treated as non-git dir")
+		gotDir, ok := ResolveLocalDir(subDir)
+		s.True(ok, "subdirectory inside git repo should be treated as local non-git dir")
+		s.Equal(subDir, gotDir)
+	})
+}

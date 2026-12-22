@@ -787,6 +787,102 @@ func (s *ManagerSuite) TestCommandStdoutNamelessRequiresAs() {
 	s.Equal("custom-stdout", inst.Skills[0].Name)
 }
 
+func (s *ManagerSuite) TestLocalNonGitDirLifecycle() {
+	ctx := context.Background()
+	mgr, _, _ := s.newTestManager()
+
+	localDir := filepath.Join(s.T().TempDir(), "local-skills")
+	s.writeTestFile(filepath.Join(localDir, "SKILL.md"), "---\nname: root-local\ndescription: root skill\n---\n# Root v1\n", 0o644)
+	s.writeTestFile(filepath.Join(localDir, "skills", "child", "SKILL.md"), "---\nname: child-local\ndescription: child skill\n---\n# Child v1\n", 0o644)
+
+	// Discover finds both skills without requiring a git repository.
+	disc, err := mgr.Discover(ctx, localDir, source.ParseOptions{}, discover.Options{})
+	s.Require().NoError(err)
+	s.Empty(disc.HeadCommit)
+	s.Require().Len(disc.Skills, 2)
+
+	// Install globally.
+	inst, err := mgr.Install(ctx, InstallRequest{
+		RawSource: localDir,
+		Skills:    []string{"child-local"},
+		Scope:     config.ScopeGlobal,
+		Targets:   []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(inst.Skills, 1)
+	s.Equal("child-local", inst.Skills[0].Name)
+	s.Equal("local", inst.Skills[0].Source.Provider)
+	s.Empty(inst.Skills[0].Source.Commit)
+	s.Equal(localDir, inst.Skills[0].Source.CloneURL)
+
+	// Update with no changes reports up-to-date.
+	upd1, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal})
+	s.Require().NoError(err)
+	s.Require().Len(upd1.Items, 1)
+	s.Equal(StatusUpToDate, upd1.Items[0].Status)
+
+	// RefOverride on a non-git local directory returns an error.
+	_, err = mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal, RefOverride: "main"})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "not a git repository")
+
+	// Modify source file -> DryRun reports update available.
+	s.writeTestFile(filepath.Join(localDir, "skills", "child", "SKILL.md"), "---\nname: child-local\ndescription: child skill\n---\n# Child v2\n", 0o644)
+	updDry, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal, DryRun: true})
+	s.Require().NoError(err)
+	s.Require().Len(updDry.Items, 1)
+	s.Equal(StatusUpdateAvailable, updDry.Items[0].Status)
+
+	// Dirty local installation is skipped unless Force=true.
+	installedFile := filepath.Join(inst.Skills[0].StorePath, "SKILL.md")
+	s.writeTestFile(installedFile, "locally edited\n", 0o644)
+	updDirty, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal})
+	s.Require().NoError(err)
+	s.Require().Len(updDirty.Items, 1)
+	s.Equal(StatusDirty, updDirty.Items[0].Status)
+
+	// Force update applies v2.
+	updForce, err := mgr.Update(ctx, UpdateRequest{Scope: config.ScopeGlobal, Force: true})
+	s.Require().NoError(err)
+	s.Require().Len(updForce.Items, 1)
+	s.Equal(StatusUpdated, updForce.Items[0].Status)
+
+	gotContent, err := os.ReadFile(installedFile)
+	s.Require().NoError(err)
+	s.Contains(string(gotContent), "Child v2")
+
+	// Project-scoped install + Sync (including frozen integrity check).
+	projectRoot := filepath.Join(s.T().TempDir(), "proj")
+	s.Require().NoError(os.MkdirAll(projectRoot, 0o755))
+
+	projInst, err := mgr.Install(ctx, InstallRequest{
+		RawSource:   localDir,
+		Skills:      []string{"child-local"},
+		Scope:       config.ScopeProject,
+		ProjectRoot: projectRoot,
+		Targets:     []string{"agents"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(projInst.Skills, 1)
+
+	// Remove target and restore via frozen Sync.
+	targetPath := filepath.Join(projectRoot, filepath.FromSlash(projInst.Skills[0].Targets[0].Path))
+	s.Require().NoError(os.RemoveAll(targetPath))
+	syncRes, err := mgr.Sync(ctx, SyncRequest{ProjectRoot: projectRoot, Frozen: true})
+	s.Require().NoError(err)
+	s.Require().Len(syncRes.Items, 1)
+
+	syncedContent, err := os.ReadFile(filepath.Join(targetPath, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(syncedContent), "Child v2")
+
+	// Mutating source directory causes frozen Sync to fail integrity check.
+	s.writeTestFile(filepath.Join(localDir, "skills", "child", "SKILL.md"), "---\nname: child-local\ndescription: child skill\n---\n# Child v3\n", 0o644)
+	_, err = mgr.Sync(ctx, SyncRequest{ProjectRoot: projectRoot, Frozen: true, Force: true})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "integrity mismatch")
+}
+
 func (s *ManagerSuite) newTestManager() (*Manager, config.Paths, string) {
 	s.T().Helper()
 	root := s.T().TempDir()

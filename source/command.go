@@ -312,10 +312,25 @@ func (s *CommandSession) ListTree(ctx context.Context) ([]string, error) {
 	if s == nil || s.dir == "" {
 		return nil, errors.New("command session is closed")
 	}
-
-	rootReal, err := filepath.EvalSymlinks(s.dir)
+	files, err := listDirTree(ctx, s.dir)
 	if err != nil {
-		rootReal = filepath.Clean(s.dir)
+		return nil, fmt.Errorf("walking command staging directory: %w", err)
+	}
+	return files, nil
+}
+
+// ReadFiles reads the requested relative paths from the staging directory.
+func (s *CommandSession) ReadFiles(ctx context.Context, paths []string) (map[string][]byte, error) {
+	if s == nil || s.dir == "" {
+		return nil, errors.New("command session is closed")
+	}
+	return readDirFiles(ctx, s.dir, paths, false)
+}
+
+func listDirTree(ctx context.Context, rootDir string) ([]string, error) {
+	rootReal, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		rootReal = filepath.Clean(rootDir)
 	}
 
 	visitedRealDirs := map[string]bool{
@@ -375,11 +390,10 @@ func (s *CommandSession) ListTree(ctx context.Context) ([]string, error) {
 			}
 			realPath, evalErr := filepath.EvalSymlinks(absPath)
 			if evalErr != nil {
-				// Ignore dangling symlinks produced by external CLIs.
+				// Ignore dangling symlinks.
 				continue
 			}
-			// Skip symlinks pointing inside the staging directory to avoid
-			// duplicate skill discovery.
+			// Skip symlinks pointing inside rootDir to avoid duplicate skill discovery.
 			if isPathWithin(realPath, rootReal) {
 				continue
 			}
@@ -403,20 +417,15 @@ func (s *CommandSession) ListTree(ctx context.Context) ([]string, error) {
 		return nil
 	}
 
-	if err := walkDir(s.dir, ""); err != nil {
-		return nil, fmt.Errorf("walking command staging directory: %w", err)
+	if err := walkDir(rootDir, ""); err != nil {
+		return nil, err
 	}
 
 	slices.Sort(files)
 	return files, nil
 }
 
-// ReadFiles reads the requested relative paths from the staging directory.
-func (s *CommandSession) ReadFiles(ctx context.Context, paths []string) (map[string][]byte, error) {
-	if s == nil || s.dir == "" {
-		return nil, errors.New("command session is closed")
-	}
-
+func readDirFiles(ctx context.Context, rootDir string, paths []string, ignoreMissing bool) (map[string][]byte, error) {
 	out := make(map[string][]byte, len(paths))
 	for _, raw := range paths {
 		if err := ctx.Err(); err != nil {
@@ -424,12 +433,15 @@ func (s *CommandSession) ReadFiles(ctx context.Context, paths []string) (map[str
 		}
 		cleanRel := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
 		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
-			return nil, fmt.Errorf("invalid staging file path %q", raw)
+			return nil, fmt.Errorf("invalid file path %q", raw)
 		}
-		absPath := filepath.Join(s.dir, filepath.FromSlash(cleanRel))
+		absPath := filepath.Join(rootDir, filepath.FromSlash(cleanRel))
 		data, err := os.ReadFile(absPath)
 		if err != nil {
-			return nil, fmt.Errorf("reading staged file %q: %w", raw, err)
+			if ignoreMissing && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("reading file %q: %w", raw, err)
 		}
 		out[raw] = data
 	}

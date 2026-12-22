@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,21 +15,82 @@ import (
 	"strings"
 )
 
-// RepoSession represents a temporary shallow/partial Git clone used to inspect
-// repository trees, read selected files, and sparsely check out skill folders.
+// RepoSession represents a temporary shallow/partial Git clone (or a direct
+// read-only handle to a local non-Git directory) used to inspect trees, read
+// selected files, and sparsely check out skill folders.
 type RepoSession struct {
 	dir             string
 	headCommit      string
 	resolvedRef     string
 	resolvedRefKind RefKind
 	verbose         io.Writer
+	isLocalDir      bool
+}
+
+// ResolveLocalDir reports whether cloneURL refers to an existing local
+// filesystem directory that is not a Git repository (neither a working tree
+// containing .git nor a bare repository with HEAD and objects/).
+func ResolveLocalDir(cloneURL string) (string, bool) {
+	dir, ok := localPathFromCloneURL(cloneURL)
+	if !ok {
+		return "", false
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	if isGitRepoDir(dir) {
+		return "", false
+	}
+	return dir, true
+}
+
+func localPathFromCloneURL(cloneURL string) (string, bool) {
+	if cloneURL == "" {
+		return "", false
+	}
+	if strings.HasPrefix(cloneURL, "file://") {
+		u, err := url.Parse(cloneURL)
+		if err != nil || (u.Host != "" && u.Host != "localhost") || u.Path == "" {
+			return "", false
+		}
+		return filepath.Clean(filepath.FromSlash(u.Path)), true
+	}
+	if strings.Contains(cloneURL, "://") || isSCPStyle(cloneURL) {
+		return "", false
+	}
+	return filepath.Clean(cloneURL), true
+}
+
+func isGitRepoDir(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		return true
+	}
+	headInfo, headErr := os.Stat(filepath.Join(dir, "HEAD"))
+	if headErr != nil || headInfo.IsDir() {
+		return false
+	}
+	objInfo, objErr := os.Stat(filepath.Join(dir, "objects"))
+	return objErr == nil && objInfo.IsDir()
 }
 
 // OpenRepo prepares a temporary Git working directory for spec without checking
-// out working tree files yet. Callers must call Close when done.
+// out working tree files yet, or opens a local non-Git directory directly.
+// Callers must call Close when done.
 func OpenRepo(ctx context.Context, spec Spec, verbose io.Writer) (*RepoSession, error) {
 	if spec.CloneURL == "" {
 		return nil, errors.New("empty clone URL")
+	}
+
+	if localDir, ok := ResolveLocalDir(spec.CloneURL); ok {
+		if spec.Ref != "" {
+			return nil, fmt.Errorf("local directory %s is not a git repository; cannot resolve ref %q", localDir, spec.Ref)
+		}
+		return &RepoSession{
+			dir:        localDir,
+			verbose:    verbose,
+			isLocalDir: true,
+		}, nil
 	}
 
 	var (
@@ -100,14 +162,24 @@ func OpenRepo(ctx context.Context, spec Spec, verbose io.Writer) (*RepoSession, 
 	}, nil
 }
 
-// Close deletes the temporary repository directory. It is safe to call more than once.
+// Close deletes the temporary repository directory. For local non-Git directory
+// sessions, Close only clears the handle without deleting any user files.
+// It is safe to call more than once.
 func (s *RepoSession) Close() error {
 	if s == nil || s.dir == "" {
 		return nil
 	}
-	err := os.RemoveAll(s.dir)
+	dir := s.dir
 	s.dir = ""
-	return err
+	if s.isLocalDir {
+		return nil
+	}
+	return os.RemoveAll(dir)
+}
+
+// IsLocalDir reports whether this session reads directly from a local non-Git directory.
+func (s *RepoSession) IsLocalDir() bool {
+	return s != nil && s.isLocalDir
 }
 
 // Dir returns the path to the temporary repository directory.
@@ -125,8 +197,20 @@ func (s *RepoSession) ResolvedRef() (string, RefKind) {
 	return s.resolvedRef, s.resolvedRefKind
 }
 
-// ListTree lists all file paths at HEAD using NUL-delimited Git output.
+// ListTree lists all file paths at HEAD using NUL-delimited Git output, or
+// walks the directory directly for local non-Git directory sessions.
 func (s *RepoSession) ListTree(ctx context.Context) ([]string, error) {
+	if s.isLocalDir {
+		if s.dir == "" {
+			return nil, errors.New("repository session is closed")
+		}
+		files, err := listDirTree(ctx, s.dir)
+		if err != nil {
+			return nil, fmt.Errorf("listing local directory %s: %w", s.dir, err)
+		}
+		return files, nil
+	}
+
 	out, err := runGitOutput(ctx, s.dir, nil, s.verbose, "ls-tree", "-r", "--name-only", "-z", "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("listing repository tree: %w", err)
@@ -151,6 +235,13 @@ func (s *RepoSession) ReadFiles(ctx context.Context, paths []string) (map[string
 	result := make(map[string][]byte)
 	if len(paths) == 0 {
 		return result, nil
+	}
+
+	if s.isLocalDir {
+		if s.dir == "" {
+			return nil, errors.New("repository session is closed")
+		}
+		return readDirFiles(ctx, s.dir, paths, true)
 	}
 
 	var stdinBuf bytes.Buffer
@@ -295,6 +386,14 @@ func escapeSparsePattern(p string) string {
 // the full repository.
 func (s *RepoSession) CheckoutSubdirs(ctx context.Context, dirs []string) error {
 	if len(dirs) == 0 {
+		return nil
+	}
+	if s.isLocalDir {
+		for _, dir := range dirs {
+			if _, err := cleanSubpath(dir); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
