@@ -913,6 +913,98 @@ func (s *ManagerSuite) newTestManager() (*Manager, config.Paths, string) {
 	return NewManager(cfg, paths, nil), paths, home
 }
 
+func (s *ManagerSuite) TestUpdateDereferencedLinkTarget() {
+	mgr, _, home := s.newTestManager()
+	workDir, bareDir := s.initBareSkillRepo(map[string]string{
+		"go/SKILL.md": "---\nname: go\n---\nv1\n",
+	})
+	ctx := context.Background()
+
+	res, err := mgr.Install(ctx, InstallRequest{
+		RawSource: bareDir,
+		Scope:     config.ScopeGlobal,
+		Targets:   []string{"agents", "antigravity"},
+	})
+	s.Require().NoError(err)
+	s.Require().Len(res.Skills, 1)
+
+	storePath := res.Skills[0].StorePath
+	agTarget := filepath.Join(home, ".gemini", "config", "skills", "go")
+
+	// Simulate an external tool dereferencing the antigravity symlink into an unmodified copy.
+	s.Require().NoError(os.Remove(agTarget))
+	s.Require().NoError(CopySkillDir(storePath, agTarget))
+
+	info, err := os.Lstat(agTarget)
+	s.Require().NoError(err)
+	s.Zero(info.Mode()&os.ModeSymlink, "precondition: antigravity target should be a regular directory")
+
+	// Push v2 upstream.
+	s.writeTestFile(filepath.Join(workDir, "go", "SKILL.md"), "---\nname: go\n---\nv2\n", 0o644)
+	s.runGit(workDir, "add", ".")
+	s.runGit(workDir, "commit", "-m", "v2")
+	s.runGit(workDir, "push", "origin", "main")
+
+	// Update without --force should recognize the unmodified copy and restore the symlink.
+	upd, err := mgr.Update(ctx, UpdateRequest{
+		Names: []string{"go"},
+		Scope: config.ScopeGlobal,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(upd.Items, 1)
+	s.Equal(StatusUpdated, upd.Items[0].Status)
+
+	info, err = os.Lstat(agTarget)
+	s.Require().NoError(err)
+	s.NotZero(info.Mode()&os.ModeSymlink, "antigravity target should be restored to a symlink")
+	linkTarget, err := os.Readlink(agTarget)
+	s.Require().NoError(err)
+	s.Equal(storePath, linkTarget)
+
+	content, err := os.ReadFile(filepath.Join(agTarget, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(content), "v2")
+
+	// Now replace the symlink with a locally modified directory and push v3.
+	s.Require().NoError(os.Remove(agTarget))
+	s.Require().NoError(CopySkillDir(storePath, agTarget))
+	s.writeTestFile(filepath.Join(agTarget, "SKILL.md"), "---\nname: go\n---\nlocal edit\n", 0o644)
+
+	s.writeTestFile(filepath.Join(workDir, "go", "SKILL.md"), "---\nname: go\n---\nv3\n", 0o644)
+	s.runGit(workDir, "add", ".")
+	s.runGit(workDir, "commit", "-m", "v3")
+	s.runGit(workDir, "push", "origin", "main")
+
+	// Update without --force must fail and must NOT mutate storePath ahead of state.json.
+	_, err = mgr.Update(ctx, UpdateRequest{
+		Names: []string{"go"},
+		Scope: config.ScopeGlobal,
+	})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "already exists (pass --force to overwrite)")
+
+	storeContent, err := os.ReadFile(filepath.Join(storePath, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(storeContent), "v2", "storePath must remain untouched when target pre-flight fails")
+
+	// Update with --force should overwrite the modified directory and update to v3.
+	updForce, err := mgr.Update(ctx, UpdateRequest{
+		Names: []string{"go"},
+		Scope: config.ScopeGlobal,
+		Force: true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(updForce.Items, 1)
+	s.Equal(StatusUpdated, updForce.Items[0].Status)
+
+	info, err = os.Lstat(agTarget)
+	s.Require().NoError(err)
+	s.NotZero(info.Mode()&os.ModeSymlink)
+	content, err = os.ReadFile(filepath.Join(agTarget, "SKILL.md"))
+	s.Require().NoError(err)
+	s.Contains(string(content), "v3")
+}
+
 func (s *ManagerSuite) initBareSkillRepo(files map[string]string) (workDir, bareDir string) {
 	s.T().Helper()
 	base := s.T().TempDir()

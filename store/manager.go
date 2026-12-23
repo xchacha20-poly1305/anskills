@@ -2081,13 +2081,65 @@ func (m *Manager) resolveUpdateProjects(req UpdateRequest, st *GlobalState) ([]s
 	return roots, nil
 }
 
+type managedLinkAction struct {
+	absPath      string
+	forceSymlink bool
+}
+
+// checkManagedLinkTarget inspects absTarget before updating or restoring a ModeLink skill.
+// When absTarget has been turned into a regular directory whose content hash matches
+// expectedHash (for example, an external tool dereferenced the managed symlink into an
+// unmodified copy), it marks the target safe to replace with a symlink without --force.
+func checkManagedLinkTarget(storePath, absTarget, expectedHash string, force bool) (managedLinkAction, error) {
+	if force {
+		return managedLinkAction{absPath: absTarget, forceSymlink: true}, nil
+	}
+
+	info, err := os.Lstat(absTarget)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return managedLinkAction{absPath: absTarget}, nil
+		}
+		return managedLinkAction{}, fmt.Errorf("inspecting target path %s: %w", absTarget, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		existingTarget, readErr := os.Readlink(absTarget)
+		if readErr == nil && filepath.Clean(existingTarget) == filepath.Clean(storePath) {
+			return managedLinkAction{absPath: absTarget}, nil
+		}
+		return managedLinkAction{}, fmt.Errorf("target path %s already exists (pass --force to overwrite)", absTarget)
+	}
+
+	if info.IsDir() && expectedHash != "" {
+		if diskHash, hashErr := HashDir(absTarget); hashErr == nil && diskHash == expectedHash {
+			return managedLinkAction{absPath: absTarget, forceSymlink: true}, nil
+		}
+	}
+
+	return managedLinkAction{}, fmt.Errorf("target path %s already exists (pass --force to overwrite)", absTarget)
+}
+
 func (m *Manager) applyUpdatedSkill(rec *SkillRecord, projectRoot string, copyFn func(dst string) error, force bool) (string, error) {
 	if rec.Mode == ModeLink {
 		storePath := rec.StorePath
 		if storePath == "" {
 			storePath = filepath.Join(m.Paths.StoreDir, sanitizeStoreKey(rec.Source.Provider, rec.Source.Repo, rec.Source.Subpath, rec.Name))
-			rec.StorePath = storePath
 		}
+
+		// Pre-flight check targets before mutating storePath so a failing target
+		// does not leave storePath ahead of persisted state.
+		actions := make([]managedLinkAction, 0, len(rec.Targets))
+		for _, target := range rec.Targets {
+			absTarget := resolveRecordTargetAbsPath(target.Path, rec.Scope, projectRoot)
+			action, err := checkManagedLinkTarget(storePath, absTarget, rec.ContentHash, force)
+			if err != nil {
+				return "", err
+			}
+			actions = append(actions, action)
+		}
+
+		rec.StorePath = storePath
 		err := copyFn(storePath)
 		if err != nil {
 			return "", err
@@ -2096,9 +2148,8 @@ func (m *Manager) applyUpdatedSkill(rec *SkillRecord, projectRoot string, copyFn
 		if err != nil {
 			return "", err
 		}
-		for _, target := range rec.Targets {
-			absTarget := resolveRecordTargetAbsPath(target.Path, rec.Scope, projectRoot)
-			if err := EnsureSymlink(storePath, absTarget, force); err != nil {
+		for _, action := range actions {
+			if err := EnsureSymlink(storePath, action.absPath, action.forceSymlink); err != nil {
 				return "", err
 			}
 		}
@@ -2128,6 +2179,17 @@ func (m *Manager) restoreLockedSkill(rec SkillRecord, absRoot string, frozen, fo
 		if storePath == "" {
 			storePath = filepath.Join(m.Paths.StoreDir, sanitizeStoreKey(rec.Source.Provider, rec.Source.Repo, rec.Source.Subpath, rec.Name))
 		}
+
+		actions := make([]managedLinkAction, 0, len(rec.Targets))
+		for _, target := range rec.Targets {
+			absTarget := resolveRecordTargetAbsPath(target.Path, config.ScopeProject, absRoot)
+			action, err := checkManagedLinkTarget(storePath, absTarget, rec.ContentHash, force)
+			if err != nil {
+				return "", err
+			}
+			actions = append(actions, action)
+		}
+
 		err := copyFn(storePath)
 		if err != nil {
 			return "", fmt.Errorf("restoring skill %q into store: %w", rec.Name, err)
@@ -2139,9 +2201,8 @@ func (m *Manager) restoreLockedSkill(rec SkillRecord, absRoot string, frozen, fo
 		if frozen && rec.ContentHash != "" && actualHash != rec.ContentHash {
 			return "", fmt.Errorf("integrity mismatch for skill %q: expected %s, got %s", rec.Name, rec.ContentHash, actualHash)
 		}
-		for _, target := range rec.Targets {
-			absTarget := resolveRecordTargetAbsPath(target.Path, config.ScopeProject, absRoot)
-			if err := EnsureSymlink(storePath, absTarget, force); err != nil {
+		for _, action := range actions {
+			if err := EnsureSymlink(storePath, action.absPath, action.forceSymlink); err != nil {
 				return "", err
 			}
 		}
